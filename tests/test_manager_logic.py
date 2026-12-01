@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import csv
 import hashlib
 import hmac
 import io
@@ -66,9 +67,9 @@ def valid_snapshot_rows(rows: list[tuple[str, str, str]]) -> str:
             f"remote {ip} 1194 udp\n"
             "resolv-retry infinite\n"
             "nobind\n"
-            "<ca>\nCA\n</ca>\n"
-            "<cert>\nCERT\n</cert>\n"
-            "<key>\nKEY\n</key>\n"
+            "<ca>\n-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n</ca>\n"
+            "<cert>\n-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n</cert>\n"
+            "<key>\n-----BEGIN PRIVATE KEY-----\nAA==\n-----END PRIVATE KEY-----\n</key>\n"
         )
         config = base64.b64encode(config_text.encode("utf-8")).decode("ascii")
         csv_rows.append(
@@ -79,6 +80,33 @@ def valid_snapshot_rows(rows: list[tuple[str, str, str]]) -> str:
 
 def valid_snapshot(ip: str = "198.51.100.10") -> str:
     return valid_snapshot_rows([(ip, "Japan", "JP")])
+
+
+def snapshot_rows_with_remote(rows: list[tuple[str, str, str, str]]) -> str:
+    """Like valid_snapshot_rows, but each row is (ip, remote, country_long,
+    country_short): the IP column and the config `remote` host are
+    independent, so the IP-column check in parse_and_validate_snapshot
+    can be tested in isolation from the config-level `remote` check."""
+    csv_rows = [
+        "#HostName,IP,Score,Ping,Speed,CountryLong,CountryShort,NumVpnSessions,OpenVPN_ConfigData_Base64"
+    ]
+    for index, (ip, remote, country_long, country_short) in enumerate(rows):
+        config_text = (
+            "client\n"
+            "dev tun\n"
+            "proto udp\n"
+            f"remote {remote} 1194 udp\n"
+            "resolv-retry infinite\n"
+            "nobind\n"
+            "<ca>\n-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n</ca>\n"
+            "<cert>\n-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n</cert>\n"
+            "<key>\n-----BEGIN PRIVATE KEY-----\nAA==\n-----END PRIVATE KEY-----\n</key>\n"
+        )
+        config = base64.b64encode(config_text.encode("utf-8")).decode("ascii")
+        csv_rows.append(
+            f"vpn{index}.example,{ip},100,20,1000,{country_long},{country_short},1,{config}"
+        )
+    return "\n".join(csv_rows) + "\n"
 
 
 class ManagerLogicTests(unittest.TestCase):
@@ -884,8 +912,8 @@ class ManagerLogicTests(unittest.TestCase):
         self.assertEqual(519, entries[-1]["index"])
 
     def test_web_update_controls_only_expose_stable_main_channel(self) -> None:
-        self.assertEqual("1.3.2", manager.APP_VERSION)
-        self.assertEqual("V1.3.2 正式版", manager.APP_VERSION_LABEL)
+        self.assertEqual("1.3.3", manager.APP_VERSION)
+        self.assertEqual("V1.3.3 正式版", manager.APP_VERSION_LABEL)
         self.assertIn("检测更新", manager.INDEX_HTML)
         self.assertIn("/api/check_update", manager.INDEX_HTML)
         self.assertIn("/tree/main", manager.INDEX_HTML)
@@ -969,7 +997,7 @@ class ManagerLogicTests(unittest.TestCase):
             result = manager.check_latest_release()
 
         self.assertFalse(result["update_available"])
-        self.assertEqual("V1.3.2 正式版", result["current_version_label"])
+        self.assertEqual("V1.3.3 正式版", result["current_version_label"])
 
     def test_latest_release_check_no_release_returns_current_without_error(self) -> None:
         import io
@@ -988,7 +1016,7 @@ class ManagerLogicTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertTrue(result["no_release"])
         self.assertFalse(result["update_available"])
-        self.assertEqual("1.3.2", result["current_version"])
+        self.assertEqual("1.3.3", result["current_version"])
 
     def test_full_sweep_order_fixed_ip_first(self) -> None:
         nodes = [
@@ -1139,7 +1167,7 @@ class ManagerLogicTests(unittest.TestCase):
             mock.patch.object(manager, "fetch_api_text", side_effect=fake_fetch) as fetch_mock,
             mock.patch.object(manager, "load_blacklist", return_value={}),
             mock.patch.object(manager, "log_to_json"),
-            mock.patch.object(manager, "read_mirror_freshness", return_value=(0.0, "")),
+            mock.patch.object(manager, "read_mirror_freshness", return_value=(0.0, "")) as freshness_mock,
         ):
             nodes = manager.fetch_candidates()
 
@@ -1150,6 +1178,257 @@ class ManagerLogicTests(unittest.TestCase):
         )
         self.assertEqual(csv_text, manager.API_CACHE_FILE.read_text(encoding="utf-8"))
         self.assertEqual("github_pages_https", manager.get_state()["last_fetch_source"])
+
+        freshness_mock.assert_called_once_with(csv_text)
+
+    def _run_mirror_check_failure(self, meta_text: str | Exception, *,
+                                  cached_text: str | None = None,
+                                  mirror_text: str | None = None,
+                                  same_ip_config: bool = False) -> tuple[list[dict], list[mock._Call]]:
+        mirror_text = mirror_text or valid_snapshot("203.0.113.91")
+        cached_text = cached_text or valid_snapshot("198.51.100.91")
+        if same_ip_config:
+            cached_text = valid_snapshot_rows([("198.51.100.91", "Japan", "JP")])
+            # Mirror row: same IP column and same `remote` (same node id
+            # JP_198.51.100.91_1194_udp), but a different profile body
+            # (mirror-only directive `verb 5`). The config travels base64
+            # inside the CSV, so the directive must be added by decoding
+            # and re-encoding -- a plain str.replace on the CSV text
+            # cannot see the plaintext and would silently no-op.
+            mirror_header, mirror_row = valid_snapshot_rows(
+                [("198.51.100.91", "Japan", "JP")]).splitlines()
+            fields = mirror_row.split(",")
+            mirror_config = base64.b64decode(fields[-1]).decode("utf-8")
+            mirror_config = mirror_config.replace("nobind\n", "nobind\nverb 5\n", 1)
+            fields[-1] = base64.b64encode(mirror_config.encode("utf-8")).decode("ascii")
+            mirror_text = mirror_header + "\n" + ",".join(fields) + "\n"
+        manager.API_CACHE_FILE.write_text(cached_text, encoding="utf-8")
+        store_calls = []
+        real_store = manager.store_node_config
+
+        def recording_store(node_id, config_text):
+            store_calls.append(mock.call(node_id, config_text))
+            return real_store(node_id, config_text)
+
+        def fake_fetch(url, verify_ssl=True, deadline_seconds=None):
+            if url in (manager.API_HTTPS_URL, manager.API_HTTP_URL):
+                raise TimeoutError("official source unavailable")
+            if url in (manager.MIRROR_HTTPS_URL, manager.MIRROR_HTTP_URL):
+                return mirror_text
+            if url == manager.MIRROR_META_URL:
+                if isinstance(meta_text, Exception):
+                    raise meta_text
+                return meta_text
+            raise AssertionError(f"unexpected URL: {url}")
+
+        with (mock.patch.object(manager, "fetch_api_text_with_deadline", side_effect=fake_fetch),
+              mock.patch.object(manager, "store_node_config", side_effect=recording_store),
+              mock.patch.object(manager, "load_blacklist", return_value={}),
+              mock.patch.object(manager, "log_to_json")):
+            nodes = manager.fetch_candidates()
+        self.assertEqual(cached_text, manager.API_CACHE_FILE.read_text(encoding="utf-8"))
+        self.assertEqual({row[0] for row in [("198.51.100.91",)]}, {node["ip"] for node in nodes})
+        mirror_ips = {"203.0.113.91"}
+        if same_ip_config:
+            mirror_ips = {"198.51.100.91"}
+            same_id = "JP_198.51.100.91_1194_udp"
+            self.assertIn("remote 198.51.100.91 1194 udp", manager.get_node_config(same_id))
+            self.assertNotIn("verb 5", manager.get_node_config(same_id))
+            # The final-state assertion above cannot discriminate: the
+            # local_cache fallback stores the cached config for the same
+            # ID afterwards, so it would pass even if the mirror profile
+            # had been stored before the check. Assert on the recorded
+            # store calls instead — no stored profile may carry the
+            # mirror-only directive.
+            self.assertFalse(any("verb 5" in call.args[1] for call in store_calls))
+        if not same_ip_config:
+            self.assertFalse(any(any(ip in call.args[0] for ip in mirror_ips) for call in store_calls))
+        return nodes, store_calls
+
+    @staticmethod
+    def _mirror_meta(csv_text: str, **overrides) -> str:
+        meta = {"sha256": hashlib.sha256(csv_text.encode("utf-8")).hexdigest(),
+                "byte_count": len(csv_text.encode("utf-8")), "generated_at": manager.time.time()}
+        meta.update(overrides)
+        return json.dumps(meta)
+
+    def test_mirror_sha_mismatch_skips_to_local_cache(self) -> None:
+        mirror = valid_snapshot("203.0.113.91")
+        meta = self._mirror_meta(mirror, sha256="0" * 64)
+        self._run_mirror_check_failure(meta, mirror_text=mirror)
+        state = manager.get_state()
+        self.assertEqual("local_cache", state["last_fetch_source"])
+        self.assertIn("快照与元数据不一致", state["last_fetch_message"])
+        self.assertIn("镜像校验失败", state["last_fetch_message"])
+        self._run_mirror_check_failure(meta, mirror_text=mirror, same_ip_config=True)
+        self.assertEqual("local_cache", manager.get_state()["last_fetch_source"])
+
+    def test_mirror_meta_fetch_failure_skips_to_local_cache(self) -> None:
+        self._run_mirror_check_failure(TimeoutError("metadata timeout"))
+        self.assertEqual("local_cache", manager.get_state()["last_fetch_source"])
+        self.assertIn("镜像校验失败", manager.get_state()["last_fetch_message"])
+
+    def test_mirror_generated_at_invalid_skips_to_local_cache(self) -> None:
+        mirror = valid_snapshot("203.0.113.91")
+        for generated_at in (0, manager.time.time() + 301):
+            with self.subTest(generated_at=generated_at):
+                self._run_mirror_check_failure(self._mirror_meta(mirror, generated_at=generated_at),
+                                               mirror_text=mirror)
+                self.assertEqual("local_cache", manager.get_state()["last_fetch_source"])
+                self.assertIn("生成时间无效", manager.get_state()["last_fetch_message"])
+
+    def test_mirror_meta_missing_field_skips_to_local_cache(self) -> None:
+        mirror = valid_snapshot("203.0.113.91")
+        meta = json.loads(self._mirror_meta(mirror))
+        del meta["generated_at"]
+        self._run_mirror_check_failure(json.dumps(meta), mirror_text=mirror)
+        self.assertEqual("local_cache", manager.get_state()["last_fetch_source"])
+        self.assertIn("镜像校验失败", manager.get_state()["last_fetch_message"])
+
+    def test_mirror_meta_missing_sha256_skips_to_local_cache(self) -> None:
+        mirror = valid_snapshot("203.0.113.91")
+        meta = json.loads(self._mirror_meta(mirror)); del meta["sha256"]
+        with mock.patch.object(manager, "fetch_api_text_with_deadline", return_value=json.dumps(meta)):
+            with self.assertRaises(manager.MirrorCheckError):
+                manager.read_mirror_freshness(mirror)
+        self._run_mirror_check_failure(json.dumps(meta), mirror_text=mirror)
+        self.assertEqual("local_cache", manager.get_state()["last_fetch_source"])
+        self.assertIn("镜像校验失败", manager.get_state()["last_fetch_message"])
+
+    def test_mirror_meta_missing_byte_count_skips_to_local_cache(self) -> None:
+        mirror = valid_snapshot("203.0.113.91")
+        meta = json.loads(self._mirror_meta(mirror)); del meta["byte_count"]
+        with mock.patch.object(manager, "fetch_api_text_with_deadline", return_value=json.dumps(meta)):
+            with self.assertRaises(manager.MirrorCheckError):
+                manager.read_mirror_freshness(mirror)
+        self._run_mirror_check_failure(json.dumps(meta), mirror_text=mirror)
+        self.assertEqual("local_cache", manager.get_state()["last_fetch_source"])
+        self.assertIn("镜像校验失败", manager.get_state()["last_fetch_message"])
+
+    def test_mirror_meta_non_dict_skips_to_local_cache(self) -> None:
+        mirror = valid_snapshot("203.0.113.91")
+        with mock.patch.object(manager, "fetch_api_text_with_deadline", return_value="[]"):
+            with self.assertRaises(manager.MirrorCheckError):
+                manager.read_mirror_freshness(mirror)
+        self._run_mirror_check_failure("[]", mirror_text=mirror)
+        self.assertEqual("local_cache", manager.get_state()["last_fetch_source"])
+        self.assertIn("镜像校验失败", manager.get_state()["last_fetch_message"])
+
+    def test_mirror_check_error_survives_later_generic_failure(self) -> None:
+        mirror = valid_snapshot("203.0.113.91")
+        def fake_fetch(url, verify_ssl=True, deadline_seconds=None):
+            if url in (manager.API_HTTPS_URL, manager.API_HTTP_URL):
+                raise TimeoutError("official failure")
+            if url in (manager.MIRROR_HTTPS_URL, manager.MIRROR_HTTP_URL):
+                return mirror
+            if url == manager.MIRROR_META_URL:
+                return self._mirror_meta(mirror, sha256="0" * 64)
+            raise AssertionError(url)
+        with (mock.patch.object(manager, "fetch_api_text_with_deadline", side_effect=fake_fetch),
+              mock.patch.object(manager, "load_blacklist", return_value={}),
+              mock.patch.object(manager, "log_to_json"),
+              mock.patch.object(manager.vpn_utils, "diagnose_api_failure", return_value=("E", "diagnosis"))):
+            with self.assertRaises(RuntimeError):
+                manager.fetch_candidates()
+        self.assertIn("镜像校验失败", manager.get_state()["last_fetch_message"])
+
+    def test_mirror_invalid_utf8_bytes_fail_closed(self) -> None:
+        raw_original = valid_snapshot("203.0.113.91").encode("utf-8") + b"# invalid: \xff\n"
+        mirror = raw_original.decode("utf-8", errors="replace")
+        metadata = json.dumps({"sha256": hashlib.sha256(raw_original).hexdigest(),
+                               "byte_count": len(raw_original), "generated_at": manager.time.time()})
+        with mock.patch.object(manager, "fetch_api_text_with_deadline", return_value=metadata):
+            with self.assertRaises(manager.MirrorCheckError):
+                manager.read_mirror_freshness(mirror)
+        cached = valid_snapshot("198.51.100.91")
+        self._run_mirror_check_failure(metadata, cached_text=cached, mirror_text=mirror)
+        self.assertEqual("local_cache", manager.get_state()["last_fetch_source"])
+
+    def test_second_mirror_source_skipped_after_check_failure(self) -> None:
+        cached = valid_snapshot("198.51.100.91")
+        first = valid_snapshot("203.0.113.91")
+        def execute(https_url, http_url, first_fails_check=True):
+            manager.API_CACHE_FILE.write_text(cached, encoding="utf-8")
+            seen = []
+            metadata_calls = 0
+            store_calls = []
+            real_store = manager.store_node_config
+            def recording_store(node_id, config_text):
+                store_calls.append(mock.call(node_id, config_text))
+                return real_store(node_id, config_text)
+            def fake(url, verify_ssl=True, deadline_seconds=None):
+                nonlocal metadata_calls
+                seen.append(url)
+                if url in (manager.API_HTTPS_URL, manager.API_HTTP_URL):
+                    raise TimeoutError("official failure")
+                if url == https_url:
+                    if first_fails_check:
+                        return first
+                    raise TimeoutError("mirror timeout")
+                if url == http_url:
+                    return cached
+                if url == manager.MIRROR_META_URL:
+                    metadata_calls += 1
+                    if first_fails_check and metadata_calls == 1:
+                        return self._mirror_meta(first, sha256="0" * 64)
+                    return self._mirror_meta(cached)
+                raise AssertionError(url)
+            with (mock.patch.object(manager, "MIRROR_HTTPS_URL", https_url),
+                  mock.patch.object(manager, "MIRROR_HTTP_URL", http_url),
+                  mock.patch.object(manager, "fetch_api_text_with_deadline", side_effect=fake),
+                  mock.patch.object(manager, "store_node_config", side_effect=recording_store),
+                  mock.patch.object(manager, "load_blacklist", return_value={}),
+                  mock.patch.object(manager, "log_to_json")):
+                result = manager.fetch_candidates()
+            self.assertFalse(any("203.0.113.91" in call.args[0] for call in store_calls))
+            return seen, result, manager.get_state()
+
+        original_https = manager.MIRROR_HTTPS_URL
+        original_http = manager.MIRROR_HTTP_URL
+        seen, nodes, state = execute(original_https, original_http)
+        self.assertNotIn(original_http, seen)
+        self.assertEqual("local_cache", state["last_fetch_source"])
+        self.assertEqual(cached, manager.API_CACHE_FILE.read_text(encoding="utf-8"))
+        self.assertEqual(["198.51.100.91"], [node["ip"] for node in nodes])
+
+        timeout_seen, _, timeout_state = execute(original_https, original_http, first_fails_check=False)
+        self.assertIn(original_http, timeout_seen)
+        self.assertEqual("github_pages_http_redirect_https", timeout_state["last_fetch_source"])
+
+        alternatives = (
+            ("https://different.example/vpngate.csv", original_http),
+            (original_https,
+             "http://liulangdegezi.github.io/aimili-vpngate-plus/other.csv"),
+            (original_https + "?v=1",
+             "http://liulangdegezi.github.io/aimili-vpngate-plus/vpngate.csv?v=2"),
+        )
+        for https_url, http_url in alternatives:
+            with self.subTest(https_url=https_url, http_url=http_url):
+                seen, nodes, state = execute(https_url, http_url)
+                self.assertIn(http_url, seen)
+                self.assertEqual("github_pages_http_redirect_https", state["last_fetch_source"])
+                self.assertEqual(["198.51.100.91"], [node["ip"] for node in nodes])
+    def test_default_mirror_urls_point_to_fork_pages(self) -> None:
+        # Guard against silently reverting to the dead upstream mirror
+        # (baoweise-bot.github.io returns 404 since the account rename).
+        self.assertEqual(
+            "https://liulangdegezi.github.io/aimili-vpngate-plus/vpngate.csv",
+            manager.MIRROR_HTTPS_URL,
+        )
+        self.assertEqual(
+            "http://liulangdegezi.github.io/aimili-vpngate-plus/vpngate.csv",
+            manager.MIRROR_HTTP_URL,
+        )
+        self.assertEqual(
+            "https://liulangdegezi.github.io/aimili-vpngate-plus/vpngate.meta.json",
+            manager.MIRROR_META_URL,
+        )
+        for url in (
+            manager.MIRROR_HTTPS_URL,
+            manager.MIRROR_HTTP_URL,
+            manager.MIRROR_META_URL,
+        ):
+            self.assertNotIn("baoweise-bot", url)
 
     def test_http_source_does_not_replace_trusted_cache(self) -> None:
         cached_text = valid_snapshot("198.51.100.20")
@@ -1204,7 +1483,9 @@ class ManagerLogicTests(unittest.TestCase):
         unsafe_config = (
             "client\ndev tun\nproto udp\nremote 198.51.100.50 1194 udp\n"
             "script-security 2\nup /tmp/payload\n"
-            "<ca>\nCA\n</ca>\n<cert>\nCERT\n</cert>\n<key>\nKEY\n</key>\n"
+            "<ca>\n-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n</ca>\n"
+            "<cert>\n-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n</cert>\n"
+            "<key>\n-----BEGIN PRIVATE KEY-----\nAA==\n-----END PRIVATE KEY-----\n</key>\n"
         )
         encoded = base64.b64encode(unsafe_config.encode("utf-8")).decode("ascii")
         csv_text = (
@@ -1214,6 +1495,10 @@ class ManagerLogicTests(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "no valid nodes"):
             snapshot_utils.parse_and_validate_snapshot(csv_text)
+        safe_config = unsafe_config.replace("script-security 2\n", "").replace("up /tmp/payload\n", "")
+        safe_encoded = base64.b64encode(safe_config.encode("utf-8")).decode("ascii")
+        safe_csv = csv_text.replace(encoded, safe_encoded)
+        self.assertEqual(1, len(snapshot_utils.parse_and_validate_snapshot(safe_csv)))
 
 
 class ProxyServerConcurrencyTests(unittest.TestCase):
@@ -1533,19 +1818,20 @@ class CodeUpdateTests(unittest.TestCase):
             _, kwargs = popen_mock.call_args
             self.assertTrue(kwargs.get("start_new_session"))
 
-    def test_version_sync_1_3_2(self) -> None:
-        self.assertEqual("1.3.2", manager.APP_VERSION)
-        self.assertEqual("V1.3.2 正式版", manager.APP_VERSION_LABEL)
-        self.assertIn("V1.3.2 正式版", manager.INDEX_HTML)
+    def test_version_sync_1_3_3(self) -> None:
+        self.assertEqual("1.3.3", manager.APP_VERSION)
+        self.assertEqual("V1.3.3 正式版", manager.APP_VERSION_LABEL)
+        self.assertIn("V1.3.3 正式版", manager.INDEX_HTML)
         install_text = (manager.ROOT_DIR / "install.sh").read_text(encoding="utf-8")
-        self.assertIn('"1.3.2"', install_text)
-        self.assertNotIn('"1.2.2"', install_text)
+        self.assertIn('"1.3.3"', install_text)
+        self.assertNotIn('"1.3.2"', install_text)
         compose_text = (manager.ROOT_DIR / "compose.yaml").read_text(encoding="utf-8")
-        self.assertIn(":1.3.2", compose_text)
-        self.assertNotIn("1.2.2", compose_text)
+        self.assertIn(":1.3.3", compose_text)
+        self.assertNotIn("1.3.2", compose_text)
         version_text = (manager.ROOT_DIR / "VERSION").read_text(encoding="utf-8").strip()
-        self.assertEqual("1.3.2", version_text)
+        self.assertEqual("1.3.3", version_text)
         changelog = (manager.ROOT_DIR / "CHANGELOG.md").read_text(encoding="utf-8")
+        self.assertIn("## V1.3.3（2026-11-30，已发布正式版 v1.3.3）", changelog)
         self.assertIn("## V1.3.2（2026-11-19，已发布正式版 v1.3.2）", changelog)
         self.assertIn("## V1.3.1（2026-11-18，已发布正式版 v1.3.1）", changelog)
         self.assertIn("## V1.3.0（2026-11-17，已发布正式版 v1.3.0）", changelog)
@@ -8159,3 +8445,751 @@ class Plus131PeerKeyTests(unittest.TestCase):
             {"action": "add", "peer": self._good_peer("peer-a")}, headers=headers)
         self.assertEqual(409, status)
         self.assertEqual("该编号已存在", data.get("error"))
+
+
+class Snapshot133FollowupTests(unittest.TestCase):
+    """§四.3–§四.5 regression coverage for snapshot freshness and profiles."""
+
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        root = Path(self.temp_dir.name)
+        self.path_patches = [
+            mock.patch.object(manager, "DATA_DIR", root),
+            mock.patch.object(manager, "CONFIG_DIR", root / "configs"),
+            mock.patch.object(manager, "CONFIG_STORE_FILE", root / "node_configs.json"),
+            mock.patch.object(manager, "NODES_FILE", root / "nodes.json"),
+            mock.patch.object(manager, "STATE_FILE", root / "state.json"),
+            mock.patch.object(manager, "AUTH_FILE", root / "auth.txt"),
+            mock.patch.object(manager, "BLACKLIST_FILE", root / "blacklist.json"),
+            mock.patch.object(manager, "API_CACHE_FILE", root / "api_snapshot.csv"),
+            mock.patch.object(manager, "API_CACHE_META_FILE", root / "api_snapshot.meta.json"),
+            mock.patch.object(manager, "BUNDLED_SNAPSHOT_FILE", root / "bundled_snapshot.csv"),
+            mock.patch.object(manager, "RETAINED_ARCHIVE_FILE", root / "retained_archive.json"),
+            mock.patch.object(manager.vpn_utils, "DATA_DIR", root),
+            mock.patch.object(manager.vpn_utils, "IP_CACHE_FILE", root / "ip_cache.json"),
+        ]
+        for patcher in self.path_patches:
+            patcher.start()
+        manager.ensure_dirs()
+        manager._config_store_cache["key"] = None
+        manager._config_store_cache["data"] = {}
+        manager.active_openvpn_process = None
+        manager.pending_openvpn_process = None
+        manager.active_openvpn_node_id = ""
+        manager.active_connection_cancel_event = None
+        manager.is_connecting = False
+        manager.consecutive_proxy_failures = 0
+        manager.last_proxy_failure_node_id = ""
+        manager.background_refill_thread = None
+        manager.background_refill_cancel_event.clear()
+        manager.active_sessions.clear()
+        manager.full_sweep_running = False
+        manager.full_sweep_cancel_requested = False
+
+    def tearDown(self) -> None:
+        if manager.connection_attempt_lock.locked():
+            manager.connection_attempt_lock.release()
+        manager.background_refill_cancel_event.set()
+        manager.background_refill_thread = None
+        for patcher in reversed(self.path_patches):
+            patcher.stop()
+        self.temp_dir.cleanup()
+
+    @staticmethod
+    def shared_ca() -> str:
+        snapshot = Path(__file__).resolve().parents[1] / "mirror" / "vpngate.csv"
+        lines = snapshot.read_text(encoding="utf-8").splitlines()
+        header_idx = next(i for i, line in enumerate(lines) if line.startswith("#HostName,"))
+        first = next(csv.DictReader(lines[header_idx:]))
+        decoded = snapshot_utils.decode_config(first["OpenVPN_ConfigData_Base64"])
+        decoded = decoded.replace("\r\n", "\n")
+        ca = decoded.split("<ca>\n", 1)[1].split("\n</ca>", 1)[0]
+        cert = base64.b64decode("".join(ca.splitlines()[1:-1]))
+        assert hashlib.sha256(cert).hexdigest() == snapshot_utils.VPNGATE_SHARED_CA_SHA256
+        return ca
+
+    @staticmethod
+    def profile(ca: str, directives: str = "") -> str:
+        return (
+            "client\n" + directives + "dev tun\nproto udp\n"
+            "remote 198.51.100.10 1194 udp\nresolv-retry infinite\nnobind\n"
+            f"<ca>\n{ca}\n</ca>\n"
+            "<cert>\n-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n</cert>\n"
+            "<key>\n-----BEGIN PRIVATE KEY-----\nAA==\n-----END PRIVATE KEY-----\n</key>\n"
+        )
+
+    @staticmethod
+    def noncanonical(ca: str) -> str:
+        return (
+            "# profile comment\r\nclient\r\n\r\ndev  tun\r\nproto udp\r\n"
+            "remote 198.51.100.10 1194 udp\r\nresolv-retry infinite\r\nnobind\r\n"
+            f"<ca>\r\n{ca}\r\n</ca>\r\n"
+            "<cert>\r\n-----BEGIN CERTIFICATE-----\r\nAA==\r\n-----END CERTIFICATE-----\r\n</cert>\r\n"
+            "<key>\r\n-----BEGIN PRIVATE KEY-----\r\nAA==\r\n-----END PRIVATE KEY-----\r\n</key>\r\n"
+        )
+
+    def fetch_at_age(self, age: int) -> dict:
+        now = 2_000_000.0
+        text = valid_snapshot()
+        generated = now - age
+        meta = json.dumps({"generated_at": generated, "sha256": hashlib.sha256(text.encode()).hexdigest(), "byte_count": len(text.encode())})
+        def fake_fetch(url, *args, **kwargs):
+            if url == manager.MIRROR_HTTPS_URL:
+                return text
+            if url == manager.MIRROR_META_URL:
+                return meta
+            raise TimeoutError("test source unavailable")
+        with (mock.patch.object(manager.time, "time", return_value=now),
+              mock.patch.object(manager, "fetch_api_text_with_deadline", side_effect=fake_fetch),
+              mock.patch.object(manager, "load_blacklist", return_value={}),
+              mock.patch.object(manager, "log_to_json")):
+            nodes = manager.fetch_candidates()
+        self.assertEqual(1, len(nodes))
+        return manager.get_state()
+
+    def test_mirror_stale_suffix_after_30_minutes(self):
+        state = self.fetch_at_age(2000)
+        self.assertEqual("ok", state["last_fetch_status"])
+        self.assertIn("超过 30 分钟更新目标", state["last_fetch_message"])
+        self.assertEqual(2_000_000.0 - 2000, state["mirror_generated_at"])
+        self.assertNotEqual(0.0, state["mirror_generated_at"])
+
+    def test_mirror_stale_suffix_boundary_1800(self):
+        state = self.fetch_at_age(1800)
+        self.assertIn("镜像生成于", state["last_fetch_message"])
+        self.assertNotIn("超过 30 分钟更新目标", state["last_fetch_message"])
+
+    def test_mirror_fresh_when_recent(self):
+        state = self.fetch_at_age(1000)
+        self.assertNotIn("超过 30 分钟更新目标", state["last_fetch_message"])
+
+    def test_ca_pinning_appends_verify_name_once(self):
+        text = snapshot_utils.validate_openvpn_config(self.profile(self.shared_ca()))
+        self.assertEqual(1, text.splitlines().count("verify-x509-name opengw.net name"))
+
+    def test_ca_pinning_replaces_existing_verify_name(self):
+        text = snapshot_utils.validate_openvpn_config(self.profile(self.shared_ca(), "verify-x509-name other.example\n"))
+        self.assertNotIn("verify-x509-name other.example", text)
+        self.assertEqual(1, text.splitlines().count("verify-x509-name opengw.net name"))
+
+    def test_ca_pinning_removes_double_dash_verify_name(self):
+        text = snapshot_utils.validate_openvpn_config(self.profile(self.shared_ca(), "--verify-x509-name other.example\n"))
+        self.assertFalse(any(line.startswith("--verify-x509-name") for line in text.splitlines()))
+        self.assertEqual(1, text.splitlines().count("verify-x509-name opengw.net name"))
+
+    def test_cert_block_shared_ca_fingerprint_does_not_pin(self):
+        shared = self.shared_ca()
+        other = "-----BEGIN CERTIFICATE-----\nAg==\n-----END CERTIFICATE-----"
+        text = self.profile(other).replace("<cert>\n-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----", f"<cert>\n{shared}")
+        result = snapshot_utils.validate_openvpn_config(text)
+        self.assertFalse(any(line.startswith("verify-x509-name ") for line in result.splitlines()))
+
+    def test_ca_pinning_replaces_multiple_existing_verify_names(self):
+        directives = "verify-x509-name one.example\nverify-x509-name two.example name\n--verify-x509-name three.example\n"
+        text = snapshot_utils.validate_openvpn_config(self.profile(self.shared_ca(), directives))
+        self.assertNotIn("verify-x509-name one.example", text)
+        self.assertNotIn("verify-x509-name two.example name", text)
+        self.assertNotIn("verify-x509-name three.example", text)
+        self.assertEqual(1, text.splitlines().count("verify-x509-name opengw.net name"))
+
+    def test_non_shared_ca_keeps_verify_name(self):
+        other = "-----BEGIN CERTIFICATE-----\nAg==\n-----END CERTIFICATE-----"
+        text = snapshot_utils.validate_openvpn_config(self.profile(other, "verify-x509-name other.example\n"))
+        self.assertIn("verify-x509-name other.example", text)
+        self.assertNotIn("verify-x509-name opengw.net name", text)
+
+    def test_validate_rejects_comp_lzo(self):
+        with self.assertRaises(ValueError):
+            snapshot_utils.validate_openvpn_config(self.profile(self.shared_ca(), "comp-lzo\n"))
+
+    def test_validate_rejects_compress(self):
+        with self.assertRaises(ValueError):
+            snapshot_utils.validate_openvpn_config(self.profile(self.shared_ca(), "compress lz4\n"))
+
+    def test_validate_rejects_long_line(self):
+        with self.assertRaises(ValueError):
+            snapshot_utils.validate_openvpn_config(self.profile(self.shared_ca(), "verb " + "1" * 240 + "\n"))
+
+    def test_validate_rejects_control_char(self):
+        with self.assertRaises(ValueError):
+            snapshot_utils.validate_openvpn_config(self.profile(self.shared_ca()).replace("client\n", "client\x07\n"))
+
+    def test_validate_directive_case_sensitive(self):
+        with self.assertRaises(ValueError):
+            snapshot_utils.validate_openvpn_config(self.profile(self.shared_ca()).replace("client\n", "Client\n"))
+        accepted = snapshot_utils.validate_openvpn_config(self.profile(self.shared_ca()).replace("client\n", "--client\n"))
+        self.assertTrue(accepted.startswith("client\n"))
+        self.assertNotIn("--client", accepted)
+
+    def test_validate_rejects_duplicate_ca_block(self):
+        text = self.profile(self.shared_ca())
+        ca_block = f"<ca>\n{self.shared_ca()}\n</ca>\n"
+        with self.assertRaises(ValueError):
+            snapshot_utils.validate_openvpn_config(text.replace(ca_block, ca_block + ca_block))
+
+    def test_validate_rejects_bad_pem_header(self):
+        bad = self.shared_ca().replace("-----BEGIN CERTIFICATE-----", "-----BEGIN BAD-----", 1)
+        with self.assertRaises(ValueError):
+            snapshot_utils.validate_openvpn_config(self.profile(bad))
+
+    def test_validate_canonical_drops_comments(self):
+        source = self.profile(self.shared_ca(), "verb   3\n").replace("client\n", "# comment\n\nclient\n")
+        result = snapshot_utils.validate_openvpn_config(source)
+        self.assertNotIn("# comment", result)
+        self.assertNotIn("\n\n", result)
+        self.assertIn("verb 3\n", result)
+        self.assertTrue(result.endswith("\n"))
+
+    def test_validated_row_reuses_canonical_text_once(self):
+        source = self.noncanonical(self.shared_ca())
+        encoded = base64.b64encode(source.encode()).decode()
+        snapshot = (
+            "#HostName,IP,Score,Ping,Speed,CountryLong,CountryShort,NumVpnSessions,OpenVPN_ConfigData_Base64\n"
+            f"vpn0.example,198.51.100.10,100,20,1000,Japan,JP,1,{encoded}\n"
+        )
+        rows = manager.parse_vpngate_rows(snapshot)
+        original_fields = [dict(row) for row in rows]
+        raw = snapshot_utils.decode_config(encoded)
+        canonical = snapshot_utils.validate_openvpn_config(raw)
+        self.assertNotEqual(raw, rows[0].validated_config_text)
+        self.assertEqual(canonical, rows[0].validated_config_text)
+        with mock.patch.object(snapshot_utils, "validate_openvpn_config", side_effect=AssertionError("validated twice")) as validate:
+            manager.rows_to_candidates(rows, {})
+        validate.assert_not_called()
+        self.assertEqual(original_fields, [dict(row) for row in rows])
+
+    def test_plain_dict_row_uses_normalized_text(self):
+        source = self.noncanonical(self.shared_ca())
+        row = {"HostName": "example", "IP": "198.51.100.10", "Score": "1", "Ping": "1", "Speed": "1", "CountryLong": "Japan", "CountryShort": "JP", "NumVpnSessions": "1", "OpenVPN_ConfigData_Base64": base64.b64encode(source.encode()).decode()}
+        with mock.patch.object(manager, "store_node_config") as store:
+            manager.rows_to_candidates([row], {})
+        stored = store.call_args.args[1]
+        self.assertEqual(1, stored.splitlines().count("verify-x509-name opengw.net name"))
+        self.assertFalse(any(line.startswith("#") for line in stored.splitlines()))
+        self.assertIn("dev tun\n", stored)
+
+    def test_multi_cert_ca_pins_once(self):
+        ca = self.shared_ca() + "\n" + "-----BEGIN CERTIFICATE-----\nAg==\n-----END CERTIFICATE-----"
+        result = snapshot_utils.validate_openvpn_config(self.profile(ca))
+        self.assertEqual(1, result.splitlines().count("verify-x509-name opengw.net name"))
+
+    def test_api_source_deadline_default_is_10_seconds(self):
+        root = Path(__file__).resolve().parents[1]
+        # The subprocess imports the manager, and the import runs
+        # load_ui_config(), which creates <DATA_DIR>/ui_auth.json when
+        # it is missing. Point the data dir at a tempdir so the suite
+        # never writes into the repo (or a live install directory).
+        with tempfile.TemporaryDirectory() as data_dir:
+            env = {key: value for key, value in os.environ.items() if key != "API_SOURCE_DEADLINE_SECONDS"}
+            env["VPNGATE_DATA_DIR"] = data_dir
+            result = subprocess.run(
+                [shutil.which("python3") or "python3", "-c",
+                 "import vpngate_manager; print('DEADLINE=' + str(vpngate_manager.API_SOURCE_DEADLINE_SECONDS))"],
+                cwd=root, env=env, capture_output=True, text=True, timeout=120,
+            )
+            self.assertEqual(0, result.returncode, result.stderr)
+            self.assertIn("DEADLINE=10", result.stdout)
+
+    def test_env_int_override_reads_environment(self):
+        for raw, expected in (("20", 20), ("abc", 6), ("1", 6)):
+            with self.subTest(raw=raw), mock.patch.dict(os.environ, {"API_SOURCE_DEADLINE_SECONDS": raw}):
+                self.assertEqual(expected, manager.env_int("API_SOURCE_DEADLINE_SECONDS", 6, 2, 30))
+
+    def test_mirror_meta_url_empty_or_http_skips_mirror(self):
+        for url in ("", "http://example.invalid/vpngate.meta.json"):
+            with self.subTest(url=url), mock.patch.object(manager, "MIRROR_META_URL", url):
+                with self.assertRaises(manager.MirrorCheckError) as ctx:
+                    manager.read_mirror_freshness(valid_snapshot())
+                self.assertIn("镜像元数据需要 HTTPS 地址", str(ctx.exception))
+        # End to end: fetch_candidates must skip the mirror source and
+        # fall back to local_cache when the meta URL cannot be HTTPS.
+        cached_text = valid_snapshot("198.51.100.91")
+        manager.API_CACHE_FILE.write_text(cached_text, encoding="utf-8")
+
+        def fake_fetch(url, verify_ssl=True, deadline_seconds=None):
+            if url in (manager.API_HTTPS_URL, manager.API_HTTP_URL):
+                raise TimeoutError("official source unavailable")
+            if url in (manager.MIRROR_HTTPS_URL, manager.MIRROR_HTTP_URL):
+                return valid_snapshot("203.0.113.91")
+            raise AssertionError(f"unexpected URL: {url}")
+
+        for url in ("", "http://example.invalid/vpngate.meta.json"):
+            with (self.subTest(url=url),
+                  mock.patch.object(manager, "MIRROR_META_URL", url),
+                  mock.patch.object(manager, "fetch_api_text_with_deadline",
+                                    side_effect=fake_fetch),
+                  mock.patch.object(manager, "load_blacklist", return_value={}),
+                  mock.patch.object(manager, "log_to_json")):
+                nodes = manager.fetch_candidates()
+            self.assertEqual("local_cache", manager.get_state()["last_fetch_source"])
+            self.assertEqual({"198.51.100.91"}, {node["ip"] for node in nodes})
+            self.assertIn("镜像校验失败", manager.get_state()["last_fetch_message"])
+
+    def test_mirror_crlf_snapshot_hash_matches(self):
+        now = 2_000_000.0
+        text = valid_snapshot().replace("\n", "\r\n")
+        meta = json.dumps({"generated_at": now,
+                           "sha256": hashlib.sha256(text.encode()).hexdigest(),
+                           "byte_count": len(text.encode())})
+
+        def fake_fetch(url, *args, **kwargs):
+            if url == manager.MIRROR_HTTPS_URL:
+                return text
+            if url == manager.MIRROR_META_URL:
+                return meta
+            raise TimeoutError("test source unavailable")
+
+        with (mock.patch.object(manager.time, "time", return_value=now),
+              mock.patch.object(manager, "fetch_api_text_with_deadline", side_effect=fake_fetch),
+              mock.patch.object(manager, "load_blacklist", return_value={}),
+              mock.patch.object(manager, "log_to_json")):
+            nodes = manager.fetch_candidates()
+        self.assertEqual(1, len(nodes))
+        self.assertEqual("github_pages_https", manager.get_state()["last_fetch_source"])
+
+    def test_parse_skips_invalid_or_percent_ip(self):
+        # IP column and config `remote` are independent here: the first
+        # two rows are caught only by the IP-column check (their `remote`
+        # is valid), the third only by the config-level `remote` check
+        # (its IP column is valid), and only the last row survives.
+        text = snapshot_rows_with_remote([("bad..host", "198.51.100.10", "Japan", "JP"),
+                                          ("fe80::1%eth0", "198.51.100.10", "Japan", "JP"),
+                                          ("198.51.100.10", "bad..host", "Japan", "JP"),
+                                          ("198.51.100.10", "198.51.100.10", "Japan", "JP")])
+        rows = snapshot_utils.parse_and_validate_snapshot(text)
+        self.assertEqual(1, len(rows))
+        self.assertEqual("198.51.100.10", rows[0]["IP"])
+
+    def test_validate_rejects_none_null_cipher(self):
+        for directive in ("auth none", "cipher none", "data-ciphers AES-256-GCM:none",
+                          "data-ciphers-fallback null"):
+            with self.subTest(directive=directive):
+                text = self.profile(self.shared_ca()).replace("dev tun\n", f"dev tun\n{directive}\n", 1)
+                with self.assertRaises(ValueError):
+                    snapshot_utils.validate_openvpn_config(text)
+
+    def test_validate_rejects_bad_devtype_proto_remote(self):
+        cases = [
+            self.profile(self.shared_ca()).replace("dev tun\n", "dev tun\ndev-type tap\n", 1),
+            self.profile(self.shared_ca()).replace("dev tun\n", "dev tun\nproto sctp\n", 1),
+            self.profile(self.shared_ca()).replace("remote 198.51.100.10 1194 udp\n",
+                                                   "remote 198.51.100.10 70000 udp\n", 1),
+            self.profile(self.shared_ca()).replace("remote 198.51.100.10 1194 udp\n",
+                                                   "remote 198.51.100.10 abc udp\n", 1),
+        ]
+        for text in cases:
+            with self.assertRaises(ValueError):
+                snapshot_utils.validate_openvpn_config(text)
+
+    def test_validate_size_check_before_crlf_normalization(self):
+        base = self.profile(self.shared_ca()).replace("\n", "\r\n")
+        line = "#" + "x" * 99 + "\r\n"
+        text = base
+        while len(text.encode("utf-8")) <= snapshot_utils.MAX_CONFIG_BYTES:
+            text += line
+        self.assertGreater(len(text.encode("utf-8")), snapshot_utils.MAX_CONFIG_BYTES)
+        self.assertLess(len(text.replace("\r\n", "\n").encode("utf-8")), snapshot_utils.MAX_CONFIG_BYTES)
+        with self.assertRaises(ValueError):
+            snapshot_utils.validate_openvpn_config(text)
+
+    def test_valid_remote_host_cases(self):
+        self.assertTrue(snapshot_utils.valid_remote_host("2001:db8::1"))
+        self.assertTrue(snapshot_utils.valid_remote_host("example.com."))
+        self.assertFalse(snapshot_utils.valid_remote_host("x" * 64))
+        self.assertFalse(snapshot_utils.valid_remote_host(".".join(["a" * 63] * 4)))
+        self.assertFalse(snapshot_utils.valid_remote_host("192.168.1.1%eth0"))
+
+    def test_validate_rejects_inline_block_failures(self):
+        cases = [
+            self.profile("-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----"),
+            self.profile("-----BEGIN CERTIFICATE-----\nAA=="),
+            self.profile("-----BEGIN CERTIFICATE-----\nAA==!!\n-----END CERTIFICATE-----"),
+            self.profile("-----BEGIN CERTIFICATE-----\nA\n-----END CERTIFICATE-----"),
+            self.profile(self.shared_ca()).replace(
+                "<key>\n",
+                "<tls-auth>\n-----BEGIN OpenVPN Static key V1-----\nZZZZ\n"
+                "-----END OpenVPN Static key V1-----\n</tls-auth>\n<key>\n", 1),
+        ]
+        for text in cases:
+            with self.assertRaises(ValueError):
+                snapshot_utils.validate_openvpn_config(text)
+
+    def test_validate_accepts_crlf_line_endings(self):
+        source = self.profile(self.shared_ca()).replace("\n", "\r\n")
+        result = snapshot_utils.validate_openvpn_config(source)
+        self.assertNotIn("\r", result)
+        self.assertTrue(result.endswith("\n"))
+        self.assertEqual(snapshot_utils.validate_openvpn_config(self.profile(self.shared_ca())), result)
+
+    def test_validate_requires_client_remote_and_blocks(self):
+        base = self.profile(self.shared_ca())
+        cases = [
+            base.replace("client\n", "", 1),
+            base.replace("remote 198.51.100.10 1194 udp\n", "", 1),
+            base.replace("<cert>\n-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n</cert>\n", "", 1),
+            base.replace("<key>\n-----BEGIN PRIVATE KEY-----\nAA==\n-----END PRIVATE KEY-----\n</key>\n", "", 1),
+        ]
+        for text in cases:
+            with self.assertRaises(ValueError):
+                snapshot_utils.validate_openvpn_config(text)
+
+    def test_mirror_generated_at_slightly_future_renders(self):
+        state = self.fetch_at_age(-200)
+        self.assertIn("镜像生成于 1 分钟前", state["last_fetch_message"])
+        self.assertNotIn("超过 30 分钟更新目标", state["last_fetch_message"])
+
+    def test_target_valid_nodes_is_three(self):
+        self.assertEqual(3, manager.TARGET_VALID_NODES)
+
+    def test_mirror_address_and_repo_unchanged(self):
+        for url in (manager.MIRROR_HTTPS_URL, manager.MIRROR_META_URL):
+            host = url.split("://", 1)[1].split("/", 1)[0]
+            self.assertEqual("liulangdegezi.github.io", host)
+        self.assertEqual("liulangdegezi/aimili-vpngate-plus", manager.GITHUB_REPOSITORY)
+
+    def test_plaintext_http_defaults_unchanged(self):
+        self.assertEqual("http://www.vpngate.net/api/iphone/", manager.API_HTTP_URL)
+        self.assertEqual("http://liulangdegezi.github.io/aimili-vpngate-plus/vpngate.csv",
+                         manager.MIRROR_HTTP_URL)
+
+    def test_api_network_sources_order_is_four_in_sequence(self):
+        self.assertEqual([manager.API_HTTPS_URL, manager.API_HTTP_URL,
+                          manager.MIRROR_HTTPS_URL, manager.MIRROR_HTTP_URL],
+                         [url for _, url in manager.api_network_sources()])
+
+    def test_snapshot_parse_stops_at_max_rows(self):
+        text = valid_snapshot_rows([(f"198.51.100.{index}", "Japan", "JP") for index in range(1, 6)])
+        with mock.patch.object(snapshot_utils, "validate_openvpn_config",
+                               return_value="canonical") as validate:
+            rows = snapshot_utils.parse_and_validate_snapshot(text, max_rows=2)
+        self.assertEqual(2, len(rows))
+        self.assertEqual(2, validate.call_count)
+
+    def test_validated_snapshot_row_public_fields(self):
+        row = snapshot_utils.parse_and_validate_snapshot(valid_snapshot())[0]
+        self.assertIsInstance(row, snapshot_utils.ValidatedSnapshotRow)
+        self.assertEqual({"HostName", "IP", "Score", "Ping", "Speed", "CountryLong", "CountryShort",
+                          "NumVpnSessions", "OpenVPN_ConfigData_Base64"}, set(dict(row)))
+        self.assertNotIn("validated_config_text", row)
+        self.assertIsInstance(row.validated_config_text, str)
+        raw = snapshot_utils.decode_config(row["OpenVPN_ConfigData_Base64"])
+        self.assertEqual(snapshot_utils.validate_openvpn_config(raw), row.validated_config_text)
+
+    def test_panel_scope_entry_present_and_refresh_omits_countries(self):
+        html = manager.INDEX_HTML
+        self.assertIn('id="scope_button"', html)
+        self.assertIn('id="scope_modal"', html)
+        self.assertIn("订阅范围", html)
+        self.assertIn('id="scope_extra_codes"', html)
+        self.assertIn("全不选表示全部国家", html)
+        start = html.index('$("refresh").onclick=async()=>{')
+        end = html.index('$("btn_test_proxy").onclick', start)
+        refresh_handler = html[start:end]
+        self.assertNotIn("discovery_countries: Array.from(selectedDiscoveryCountries)", refresh_handler)
+        self.assertNotIn("Array.from(selectedDiscoveryCountries)", refresh_handler)
+        self.assertIn("Array.isArray(result.discovery_countries)", refresh_handler)
+        modal_start = html.index("function openScopeModal() {")
+        modal_end = html.index("async function saveScope()", modal_start)
+        open_scope = html[modal_start:modal_end]
+        self.assertIn("state.discovery_countries", open_scope)
+        self.assertNotIn("selectedDiscoveryCountries", open_scope)
+
+
+class Snapshot133PingTests(unittest.TestCase):
+    """§四.15 D-2a～D-2d + G-2a: ping call sites pass no fallback argument."""
+
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        root = Path(self.temp_dir.name)
+        self.path_patches = [
+            mock.patch.object(manager, "DATA_DIR", root),
+            mock.patch.object(manager, "CONFIG_DIR", root / "configs"),
+            mock.patch.object(manager, "CONFIG_STORE_FILE", root / "node_configs.json"),
+            mock.patch.object(manager, "NODES_FILE", root / "nodes.json"),
+            mock.patch.object(manager, "STATE_FILE", root / "state.json"),
+            mock.patch.object(manager, "AUTH_FILE", root / "auth.txt"),
+            mock.patch.object(manager, "BLACKLIST_FILE", root / "blacklist.json"),
+            mock.patch.object(manager, "API_CACHE_FILE", root / "api_snapshot.csv"),
+            mock.patch.object(manager, "API_CACHE_META_FILE", root / "api_snapshot.meta.json"),
+            mock.patch.object(manager, "BUNDLED_SNAPSHOT_FILE", root / "bundled_snapshot.csv"),
+            mock.patch.object(manager, "RETAINED_ARCHIVE_FILE", root / "retained_archive.json"),
+            mock.patch.object(manager.vpn_utils, "DATA_DIR", root),
+            mock.patch.object(manager.vpn_utils, "IP_CACHE_FILE", root / "ip_cache.json"),
+        ]
+        for patcher in self.path_patches:
+            patcher.start()
+        manager.ensure_dirs()
+        manager._config_store_cache["key"] = None
+        manager._config_store_cache["data"] = {}
+        manager.active_openvpn_process = None
+        manager.pending_openvpn_process = None
+        manager.active_openvpn_node_id = ""
+        manager.active_connection_cancel_event = None
+        manager.is_connecting = False
+        manager.consecutive_proxy_failures = 0
+        manager.last_proxy_failure_node_id = ""
+        manager.background_refill_thread = None
+        manager.background_refill_cancel_event.clear()
+        manager.active_sessions.clear()
+        manager.full_sweep_running = False
+        manager.full_sweep_cancel_requested = False
+
+    def tearDown(self) -> None:
+        if manager.connection_attempt_lock.locked():
+            manager.connection_attempt_lock.release()
+        manager.background_refill_cancel_event.set()
+        manager.background_refill_thread = None
+        for patcher in reversed(self.path_patches):
+            patcher.stop()
+        self.temp_dir.cleanup()
+
+    def write_nodes(self, count: int) -> list[dict]:
+        nodes = []
+        for index in range(count):
+            node_id = f"node-{index}"
+            nodes.append(
+                {
+                    "id": node_id,
+                    "ip": f"192.0.2.{index + 1}",
+                    "remote_host": f"192.0.2.{index + 1}",
+                    "remote_port": 1194,
+                    "ping": 300,
+                    "score": 1000 - index,
+                    "config_text": "client\nremote 192.0.2.1 1194 udp\n",
+                    "config_file": str(manager.CONFIG_DIR / f"{node_id}.ovpn"),
+                    "probe_status": "not_checked",
+                    "probed_at": 0,
+                    "active": False,
+                }
+            )
+        manager.write_json(manager.NODES_FILE, nodes)
+        return nodes
+
+    @staticmethod
+    def _fake_ping():
+        return mock.patch.object(
+            manager.vpn_utils, "ping_latency_ms",
+            side_effect=lambda h, p, *args: args[0] if args else 0)
+
+    @staticmethod
+    def _assert_two_arg_calls(fake) -> None:
+        assert fake.call_args_list, "ping_latency_ms was never called"
+        for call in fake.call_args_list:
+            assert len(call.args) == 2, f"ping call passed {len(call.args)} args: {call.args}"
+
+    def test_probe_single_node_latency_ignores_official_ping(self):
+        nodes = self.write_nodes(1)
+        with (
+            self._fake_ping() as fake,
+            mock.patch.object(manager.vpn_utils, "enrich_ip_info"),
+            mock.patch.object(manager, "run_openvpn_until_ready", return_value=(True, "ready", None)),
+        ):
+            result = manager.test_node_by_id(nodes[0]["id"])
+        self.assertEqual(0, result["latency_ms"])
+        self.assertEqual("available", result["probe_status"])
+        self._assert_two_arg_calls(fake)
+
+    def test_probe_batch_latency_ignores_official_ping(self):
+        nodes = self.write_nodes(1)
+        with (
+            self._fake_ping() as fake,
+            mock.patch.object(manager.vpn_utils, "enrich_ip_info"),
+            mock.patch.object(manager, "run_openvpn_until_ready", return_value=(True, "ready", None)),
+        ):
+            results = manager.test_multiple_nodes([nodes[0]["id"]])
+        self.assertEqual(1, len(results))
+        self.assertEqual(0, results[0]["latency_ms"])
+        self._assert_two_arg_calls(fake)
+
+    def test_connect_latency_timeout_without_local_measurement(self):
+        nodes = self.write_nodes(1)
+        process = FakeProcess()
+        with (
+            self._fake_ping() as fake,
+            mock.patch.object(manager, "run_openvpn_until_ready", return_value=(True, "ready", process)),
+            mock.patch.object(manager, "setup_policy_routing", return_value=False),
+            mock.patch.object(manager, "cleanup_policy_routing"),
+            mock.patch.object(manager, "check_proxy_health",
+                              return_value={"ok": True, "ip": "203.0.113.5", "latency_ms": 12}),
+            mock.patch.object(manager, "log_to_json"),
+        ):
+            result = manager.connect_node(nodes[0]["id"])
+        self.assertEqual(f"Connected {nodes[0]['id']}", result)
+        self.assertEqual("检测超时", manager.get_state()["active_node_latency"])
+        self._assert_two_arg_calls(fake)
+
+    def test_active_pinger_latency_timeout_without_local_measurement(self):
+        nodes = self.write_nodes(1)
+        nodes[0]["latency_ms"] = 0
+        manager.write_json(manager.NODES_FILE, nodes)
+        with (
+            self._fake_ping() as fake,
+            mock.patch.object(manager, "active_openvpn_running", return_value=True),
+            mock.patch.object(manager, "active_openvpn_node_id", nodes[0]["id"]),
+            mock.patch.object(manager.time, "sleep", side_effect=KeyboardInterrupt),
+            mock.patch.object(manager, "set_state") as set_state_mock,
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                manager.active_node_pinger()
+        timeout_calls = [call for call in set_state_mock.call_args_list
+                         if call.kwargs.get("active_node_latency") == "检测超时"]
+        self.assertTrue(timeout_calls, "active_node_pinger never reported 检测超时")
+        self._assert_two_arg_calls(fake)
+
+    def test_ping_latency_ms_real_fallback_semantics(self):
+        with (
+            mock.patch.object(manager.vpn_utils.subprocess, "run",
+                              return_value=mock.Mock(returncode=1, stdout="", stderr="")),
+            mock.patch.object(manager.vpn_utils, "tcp_latency_ms", return_value=0),
+        ):
+            self.assertEqual(0, manager.vpn_utils.ping_latency_ms("203.0.113.1", 443))
+            self.assertEqual(300, manager.vpn_utils.ping_latency_ms("203.0.113.1", 443, 300))
+
+
+class Snapshot133EndpointTests(unittest.TestCase):
+    """§四.12 refresh endpoint guards + §四.15 D-2e background ping."""
+
+    SECRET = "testsecret133"
+
+    class _SyncThread:
+        """Thread stub: start() runs the target synchronously."""
+
+        def __init__(self, target=None, args=(), kwargs=None, daemon=None):
+            self._target = target
+            self._args = args or ()
+            self._kwargs = kwargs or {}
+
+        def start(self):
+            self._target(*self._args, **self._kwargs)
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.path_patches = [
+            mock.patch.object(manager, "DATA_DIR", self.root),
+            mock.patch.object(manager, "CONFIG_DIR", self.root / "configs"),
+            mock.patch.object(manager, "CONFIG_STORE_FILE", self.root / "node_configs.json"),
+            mock.patch.object(manager, "NODES_FILE", self.root / "nodes.json"),
+            mock.patch.object(manager, "STATE_FILE", self.root / "state.json"),
+            mock.patch.object(manager, "AUTH_FILE", self.root / "auth.txt"),
+            mock.patch.object(manager, "BLACKLIST_FILE", self.root / "blacklist.json"),
+            mock.patch.object(manager, "API_CACHE_FILE", self.root / "api_snapshot.csv"),
+            mock.patch.object(manager, "API_CACHE_META_FILE", self.root / "api_snapshot.meta.json"),
+            mock.patch.object(manager, "BUNDLED_SNAPSHOT_FILE", self.root / "bundled_snapshot.csv"),
+            mock.patch.object(manager, "RETAINED_ARCHIVE_FILE", self.root / "retained_archive.json"),
+            mock.patch.object(manager.vpn_utils, "DATA_DIR", self.root),
+            mock.patch.object(manager.vpn_utils, "IP_CACHE_FILE", self.root / "ip_cache.json"),
+        ]
+        for patcher in self.path_patches:
+            patcher.start()
+        manager.ensure_dirs()
+        manager._config_store_cache["key"] = None
+        manager._config_store_cache["data"] = {}
+        manager.active_openvpn_process = None
+        manager.active_openvpn_node_id = ""
+        manager.is_connecting = False
+        manager.active_sessions.clear()
+        manager.last_active_ping_time = 0.0
+        manager.last_active_latency = 0
+        (self.root / "ui_auth.json").write_text(json.dumps(
+            {"username": "test-user", "password": "test-pass", "secret_path": self.SECRET}),
+            encoding="utf-8")
+
+    def tearDown(self) -> None:
+        for patcher in reversed(self.path_patches):
+            patcher.stop()
+
+    def _start_server(self) -> str:
+        server = manager.DualStackHTTPServer(("127.0.0.1", 0), manager.Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        def stop() -> None:
+            server.shutdown()
+            server.server_close()
+
+        self.addCleanup(stop)
+        return f"http://127.0.0.1:{server.server_address[1]}/{self.SECRET}"
+
+    def _http(self, url, headers=None, data=None, method=None):
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        req = urllib.request.Request(url, headers=headers or {}, data=data, method=method)
+        try:
+            with opener.open(req, timeout=5) as response:
+                return response.status, dict(response.headers), response.read()
+        except urllib.error.HTTPError as exc:
+            return exc.code, dict(exc.headers), exc.read()
+
+    def _login_headers(self) -> dict:
+        token = "133-test-session"
+        manager.active_sessions[token] = manager.time.time() + 600
+        self.addCleanup(manager.active_sessions.pop, token, None)
+        return {"Cookie": f"session={token}"}
+
+    def _post_json(self, base, path, payload=None, headers=None):
+        hdrs = {"Content-Type": "application/json"}
+        hdrs.update(headers or {})
+        body = json.dumps(payload).encode("utf-8")
+        status, _, data = self._http(base + path, hdrs, data=body, method="POST")
+        try:
+            return status, json.loads(data.decode("utf-8"))
+        except ValueError:
+            return status, {}
+
+    def _get_json(self, base, path, headers=None):
+        status, _, data = self._http(base + path, headers or {})
+        self.assertEqual(200, status)
+        return json.loads(data.decode("utf-8"))
+
+    def test_refresh_nodes_without_countries_keeps_saved_scope(self):
+        manager.persist_discovery_countries(["JP"])
+        base = self._start_server()
+        headers = self._login_headers()
+        with (
+            mock.patch.object(manager, "maintain_valid_nodes") as maintain_mock,
+            mock.patch.object(threading, "Thread", self._SyncThread),
+        ):
+            status, data = self._post_json(base, "/api/refresh_nodes", {}, headers=headers)
+        self.assertEqual(200, status)
+        self.assertEqual(["JP"], data["discovery_countries"])
+        self.assertEqual(["JP"], manager.load_ui_config().get("discovery_countries"))
+        maintain_mock.assert_called_once_with(force=False, trigger="manual")
+
+    def test_refresh_nodes_with_countries_persists_scope(self):
+        base = self._start_server()
+        headers = self._login_headers()
+        with (
+            mock.patch.object(manager, "maintain_valid_nodes") as maintain_mock,
+            mock.patch.object(threading, "Thread", self._SyncThread),
+        ):
+            status, data = self._post_json(base, "/api/refresh_nodes",
+                                           {"discovery_countries": ["DE", "jp"]}, headers=headers)
+        self.assertEqual(200, status)
+        self.assertEqual(["DE", "JP"], data["discovery_countries"])
+        self.assertEqual(["DE", "JP"], manager.load_ui_config().get("discovery_countries"))
+        maintain_mock.assert_called_once_with(force=False, trigger="manual")
+
+    def test_api_nodes_background_ping_ignores_official_ping(self):
+        node = {"id": "node-0", "ip": "192.0.2.1", "remote_host": "192.0.2.1", "remote_port": 1194,
+                "ping": 300, "latency_ms": 0, "score": 1000, "probe_status": "available",
+                "probed_at": 0, "active": False}
+        manager.write_json(manager.NODES_FILE, [node])
+        manager.set_state(tunnel_ready=True, proxy_ready=True, proxy_ok=True, is_connecting=False)
+        base = self._start_server()
+        headers = self._login_headers()
+        with (
+            mock.patch.object(manager.vpn_utils, "ping_latency_ms",
+                              side_effect=lambda h, p, *args: args[0] if args else 0) as fake,
+            mock.patch.object(manager, "active_openvpn_running", return_value=True),
+            mock.patch.object(manager, "active_openvpn_node_id", "node-0"),
+            mock.patch.object(manager, "last_active_ping_time", 0.0),
+            mock.patch.object(manager, "last_active_latency", 0),
+            mock.patch.object(threading, "Thread", self._SyncThread),
+        ):
+            payload = self._get_json(base, "/api/nodes", headers=headers)
+        found = next(item for item in payload["nodes"] if item["id"] == "node-0")
+        self.assertEqual(0, found["latency_ms"])
+        self.assertTrue(fake.call_args_list, "ping_latency_ms was never called")
+        for call in fake.call_args_list:
+            self.assertEqual(2, len(call.args))
