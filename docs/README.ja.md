@@ -4,8 +4,8 @@
 
 **Linux VPS 向け VPNGate ノード管理・HTTP / HTTPS / SOCKS5 プロキシゲートウェイ**
 
-[![Release](https://img.shields.io/github/v/release/baoweise-bot/aimili-vpngate?style=flat-square&label=stable&color=16a34a)](https://github.com/baoweise-bot/aimili-vpngate/releases/latest)
-[![Docker](https://img.shields.io/badge/Docker-amd64%20%7C%20386%20%7C%20arm64%20%7C%20armv7-0ea5e9?style=flat-square&logo=docker&logoColor=white)](https://github.com/baoweise-bot/aimili-vpngate/pkgs/container/aimili-vpngate)
+[![Release](https://img.shields.io/github/v/release/liulangdegezi/aimili-vpngate-plus?style=flat-square&label=stable&color=16a34a)](https://github.com/liulangdegezi/aimili-vpngate-plus/releases/latest)
+[![Docker](https://img.shields.io/badge/Docker-amd64%20%7C%20386%20%7C%20arm64%20%7C%20armv7-0ea5e9?style=flat-square&logo=docker&logoColor=white)](https://github.com/liulangdegezi/aimili-vpngate-plus/pkgs/container/aimili-vpngate-plus)
 [![License](https://img.shields.io/badge/License-GPL--3.0-334155?style=flat-square)](../LICENSE)
 
 [简体中文](../README.md) · [English](README.en.md) · **日本語** · [한국어](README.ko.md)
@@ -36,7 +36,7 @@ AimiliVPN は Python 標準ライブラリで VPNGate ノードを管理し、�
 対応する Linux VPS で `root` として実行します。
 
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/baoweise-bot/aimili-vpngate/main/install.sh)
+bash <(curl -Ls https://raw.githubusercontent.com/liulangdegezi/aimili-vpngate-plus/main/install.sh)
 ```
 
 完了後、Web 管理画面の URL、専用パス、ユーザー名、パスワードが表示されます。`ml` で管理メニューを開けます。
@@ -69,7 +69,7 @@ bash <(curl -Ls https://raw.githubusercontent.com/baoweise-bot/aimili-vpngate/ma
 ### 方法 1：ソースインストーラー
 
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/baoweise-bot/aimili-vpngate/main/install.sh)
+bash <(curl -Ls https://raw.githubusercontent.com/liulangdegezi/aimili-vpngate-plus/main/install.sh)
 ```
 
 `/opt/aimilivpn` に配置し、システムサービスを登録します。
@@ -87,26 +87,26 @@ ml uninstall       # アンインストール
 事前にスクリプトを確認する場合：
 
 ```bash
-git clone --branch main --single-branch https://github.com/baoweise-bot/aimili-vpngate.git
-cd aimili-vpngate
+git clone --branch main --single-branch https://github.com/liulangdegezi/aimili-vpngate-plus.git
+cd aimili-vpngate-plus
 sudo bash install.sh
 ```
 
-Linux 共通ソースアーカイブと SHA-256 は [GitHub Releases](https://github.com/baoweise-bot/aimili-vpngate/releases/latest) から取得できます。変更内容は Release Notes に掲載されます。
+Linux 共通ソースアーカイブと SHA-256 は [GitHub Releases](https://github.com/liulangdegezi/aimili-vpngate-plus/releases/latest) から取得できます。変更内容は Release Notes に掲載されます。
 
 ### 方法 2：Docker Compose
 
 Docker ホストには `/dev/net/tun`、host ネットワーク、`NET_ADMIN`、`NET_RAW` が必要です。
 
 ```bash
-git clone --branch main --single-branch https://github.com/baoweise-bot/aimili-vpngate.git
-cd aimili-vpngate
+git clone --branch main --single-branch https://github.com/liulangdegezi/aimili-vpngate-plus.git
+cd aimili-vpngate-plus
 docker compose pull
 docker compose up -d
 docker logs -f aimilivpn
 ```
 
-イメージ：`ghcr.io/baoweise-bot/aimili-vpngate:2.1`
+イメージ：`ghcr.io/liulangdegezi/aimili-vpngate-plus:1.3.3`
 
 更新：
 
@@ -131,7 +131,7 @@ docker run -d \
   -e LOCAL_PROXY_HOST=127.0.0.1 \
   -e LOCAL_PROXY_PORT=7928 \
   -v aimilivpn-data:/data \
-  ghcr.io/baoweise-bot/aimili-vpngate:2.1
+  ghcr.io/liulangdegezi/aimili-vpngate-plus:1.3.3
 ```
 
 </details>
@@ -140,8 +140,8 @@ docker run -d \
 <summary><strong>GHCR を利用できない場合のローカルビルド</strong></summary>
 
 ```bash
-git clone --branch main --single-branch https://github.com/baoweise-bot/aimili-vpngate.git
-cd aimili-vpngate
+git clone --branch main --single-branch https://github.com/liulangdegezi/aimili-vpngate-plus.git
+cd aimili-vpngate-plus
 docker compose build
 docker compose up -d
 ```
@@ -213,7 +213,7 @@ ssh -N \
 | Web サイト / フォーラム | お知らせと交流 | [339936.xyz](https://339936.xyz) |
 | Telegram | リアルタイム交流 | [t.me/arestemple](https://t.me/arestemple) |
 | YouTube | インストール・利用方法 | [動画を見る](https://www.youtube.com/watch?v=s-ATfXR8BpI) |
-| GitHub Issues | 再現可能な不具合と機能要望 | [Issue を作成](https://github.com/baoweise-bot/aimili-vpngate/issues) |
+| GitHub Issues | 再現可能な不具合と機能要望 | [Issue を作成](https://github.com/liulangdegezi/aimili-vpngate-plus/issues) |
 | メール | 不具合報告と連絡 | [yaohunse7@gmail.com](mailto:yaohunse7@gmail.com) |
 
 <a id="legal"></a>
@@ -231,6 +231,6 @@ ssh -N \
 
 <div align="center">
 
-[Stable Release](https://github.com/baoweise-bot/aimili-vpngate/releases/latest) · [Issues](https://github.com/baoweise-bot/aimili-vpngate/issues) · [GPL-3.0 License](../LICENSE)
+[Stable Release](https://github.com/liulangdegezi/aimili-vpngate-plus/releases/latest) · [Issues](https://github.com/liulangdegezi/aimili-vpngate-plus/issues) · [GPL-3.0 License](../LICENSE)
 
 </div>
