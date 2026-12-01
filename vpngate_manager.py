@@ -105,15 +105,15 @@ API_HTTPS_URL = os.environ.get("VPNGATE_API_HTTPS_URL", "https://www.vpngate.net
 API_HTTP_URL = os.environ.get("VPNGATE_API_HTTP_URL", "http://www.vpngate.net/api/iphone/").strip()
 MIRROR_HTTPS_URL = os.environ.get(
     "VPNGATE_MIRROR_HTTPS_URL",
-    "https://baoweise-bot.github.io/aimili-vpngate/vpngate.csv",
+    "https://liulangdegezi.github.io/aimili-vpngate-plus/vpngate.csv",
 ).strip()
 MIRROR_HTTP_URL = os.environ.get(
     "VPNGATE_MIRROR_HTTP_URL",
-    "http://baoweise-bot.github.io/aimili-vpngate/vpngate.csv",
+    "http://liulangdegezi.github.io/aimili-vpngate-plus/vpngate.csv",
 ).strip()
 MIRROR_META_URL = os.environ.get(
     "VPNGATE_MIRROR_META_URL",
-    "https://baoweise-bot.github.io/aimili-vpngate/vpngate.meta.json",
+    "https://liulangdegezi.github.io/aimili-vpngate-plus/vpngate.meta.json",
 ).strip()
 # Kept as the primary URL for diagnostics and backwards-compatible state output.
 API_URL = API_HTTPS_URL
@@ -122,7 +122,7 @@ CHECK_INTERVAL_SECONDS = env_int("CHECK_INTERVAL_SECONDS", 1260, 1)
 TARGET_VALID_NODES = env_int("TARGET_VALID_NODES", 3, 1)
 MAX_SCAN_ROWS = env_int("MAX_SCAN_ROWS", 300, 1)
 API_FETCH_TIMEOUT_SECONDS = env_int("API_FETCH_TIMEOUT_SECONDS", 10, 1, 60)
-API_SOURCE_DEADLINE_SECONDS = env_int("API_SOURCE_DEADLINE_SECONDS", 6, 2, 30)
+API_SOURCE_DEADLINE_SECONDS = env_int("API_SOURCE_DEADLINE_SECONDS", 10, 2, 30)
 OPENVPN_TEST_TIMEOUT_SECONDS = env_int("OPENVPN_TEST_TIMEOUT_SECONDS", 35, 1)
 MANUAL_TEST_NODE_LIMIT = env_int("MANUAL_TEST_NODE_LIMIT", 5, 1, 20)
 INITIAL_CONNECT_TEST_LIMIT = env_int("INITIAL_CONNECT_TEST_LIMIT", 10, 1, 50)
@@ -213,7 +213,7 @@ UPDATE_COMMAND = (
 )
 
 ROOT_DIR = Path(sys.executable).resolve().parent if globals().get("__compiled__") else Path(__file__).resolve().parent
-DEFAULT_APP_VERSION = "1.3.2"
+DEFAULT_APP_VERSION = "1.3.3"
 try:
     _version_text = (ROOT_DIR / "VERSION").read_text(encoding="utf-8").strip()
 except OSError:
@@ -3109,24 +3109,37 @@ def cache_api_snapshot(
             },
         )
 
-def read_mirror_freshness() -> tuple[float, str]:
-    if not MIRROR_META_URL:
-        return 0.0, ""
+class MirrorCheckError(ValueError):
+    pass
+
+
+def read_mirror_freshness(csv_text: str) -> tuple[float, str]:
+    if not MIRROR_META_URL.startswith("https://"):
+        raise MirrorCheckError("镜像元数据需要 HTTPS 地址")
     try:
-        raw = fetch_api_text_with_deadline(MIRROR_META_URL, True, deadline_seconds=2)
+        raw = fetch_api_text_with_deadline(MIRROR_META_URL, True, deadline_seconds=5)
         meta = json.loads(raw)
-        generated_at = float(meta.get("generated_at", 0) or 0)
-        if generated_at <= 0:
-            return 0.0, ""
-        age_seconds = max(0, int(time.time() - generated_at))
-        if age_seconds < 3600:
-            age_text = f"{max(1, age_seconds // 60)} 分钟"
-        else:
-            age_text = f"{age_seconds / 3600:.1f} 小时"
-        return generated_at, f"镜像生成于 {age_text}前"
     except Exception as exc:
-        print(f"[镜像元数据] 读取失败: {exc}", flush=True)
-        return 0.0, "镜像生成时间未知"
+        raise MirrorCheckError(f"GitHub Pages 快照元数据读取失败：{exc}") from exc
+    if not isinstance(meta, dict):
+        raise MirrorCheckError("GitHub Pages 快照元数据读取失败：元数据不是 JSON 对象")
+    try:
+        sha256 = meta["sha256"]
+        byte_count = meta["byte_count"]
+        generated_at = float(meta["generated_at"])
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        raise MirrorCheckError(f"GitHub Pages 快照元数据读取失败：{exc}") from exc
+    if sha256 != hashlib.sha256(csv_text.encode("utf-8")).hexdigest() or byte_count != len(csv_text.encode("utf-8")):
+        raise MirrorCheckError("GitHub Pages 快照与元数据不一致")
+    if not (0 < generated_at <= time.time() + 300):
+        raise MirrorCheckError("GitHub Pages 快照生成时间无效")
+    age_seconds = max(0, int(time.time() - generated_at))
+    if age_seconds < 3600:
+        age_text = f"{max(1, age_seconds // 60)} 分钟"
+    else:
+        age_text = f"{age_seconds / 3600:.1f} 小时"
+    freshness = "，超过 30 分钟更新目标" if age_seconds > 1800 else ""
+    return generated_at, f"镜像生成于 {age_text}前{freshness}"
 
 def rows_to_candidates(
     rows: list[dict[str, str]],
@@ -3146,7 +3159,7 @@ def rows_to_candidates(
                 config_text = validated_config_text
             else:
                 config_text = decode_config(row.get("OpenVPN_ConfigData_Base64", ""))
-                snapshot_utils.validate_openvpn_config(config_text)
+                config_text = snapshot_utils.validate_openvpn_config(config_text)
             node = row_to_node(row, config_text)
             # 1.2.6 stage 1: the validated config goes straight into
             # the config store; the node record itself stays metadata
@@ -3182,15 +3195,26 @@ def fetch_candidates() -> list[dict[str, Any]]:
         load_ui_config().get("discovery_countries")
     )
     last_err: Exception | None = None
+    mirror_check_error: str | None = None
     log_to_json("INFO", "Main", "开始按官方、GitHub Pages、本地缓存顺序拉取节点列表...")
+    mirror_https = urllib.parse.urlsplit(MIRROR_HTTPS_URL)
+    mirror_http = urllib.parse.urlsplit(MIRROR_HTTP_URL)
+    mirrors_same = (mirror_https.netloc, mirror_https.path, mirror_https.query) == (mirror_http.netloc, mirror_http.path, mirror_http.query)
 
     for source_name, url in api_network_sources():
+        if source_name.startswith("github_pages") and mirror_check_error and mirrors_same:
+            log_to_json("WARNING", "Main", f"跳过同源镜像 {source_name}：前一镜像一致性核对失败")
+            continue
         try:
             msg = f"尝试节点源 {source_name}: {url}"
             print(f"[fetch_candidates] {msg}", flush=True)
             log_to_json("INFO", "Main", msg)
             api_text = fetch_api_text_with_deadline(url, True)
             rows = parse_vpngate_rows(api_text)
+            mirror_generated_at = 0.0
+            mirror_freshness = ""
+            if source_name.startswith("github_pages"):
+                mirror_generated_at, mirror_freshness = read_mirror_freshness(api_text)
             candidates = rows_to_candidates(rows, blacklist)
             if not candidates:
                 raise ValueError("节点源通过格式校验，但没有未被屏蔽的候选节点")
@@ -3209,10 +3233,6 @@ def fetch_candidates() -> list[dict[str, Any]]:
                 if discovery_countries
                 else f"保留全部 {len(filtered_candidates)} 个"
             )
-            mirror_generated_at = 0.0
-            mirror_freshness = ""
-            if source_name.startswith("github_pages"):
-                mirror_generated_at, mirror_freshness = read_mirror_freshness()
             source_note = f"，{mirror_freshness}" if mirror_freshness else ""
 
             set_state(
@@ -3236,6 +3256,8 @@ def fetch_candidates() -> list[dict[str, Any]]:
             last_err = e
             print(f"[fetch_candidates] 节点源 {source_name} 失败: {e}", flush=True)
             log_to_json("WARNING", "Main", f"节点源 {source_name} 失败: {e}")
+            if source_name.startswith("github_pages") and isinstance(e, MirrorCheckError) and mirror_check_error is None:
+                mirror_check_error = str(e)[:200]
 
     local_sources = [("local_cache", API_CACHE_FILE)]
     if BUNDLED_SNAPSHOT_FILE != API_CACHE_FILE:
@@ -3266,7 +3288,7 @@ def fetch_candidates() -> list[dict[str, Any]]:
                 last_fetch_source=source_name,
                 last_fetch_message=(
                     f"网络节点源不可用，已载入 {source_name} 的 {len(candidates)} 个候选节点，"
-                    f"{scope_message}。"
+                    f"{scope_message}。".removesuffix("。") + (f"；镜像校验失败：{mirror_check_error}" if mirror_check_error else "。")
                 ),
                 blacklisted_nodes=len(blacklist),
             )
@@ -3289,7 +3311,7 @@ def fetch_candidates() -> list[dict[str, Any]]:
         last_fetch_status="error",
         last_fetch_error_code=err_code,
         last_fetch_source="",
-        last_fetch_message=diag_msg,
+        last_fetch_message=diag_msg + (f"；镜像校验失败：{mirror_check_error}" if mirror_check_error else ""),
     )
     if last_err:
         raise RuntimeError(diag_msg) from last_err
@@ -5374,7 +5396,6 @@ def test_node_by_id(node_id: str) -> dict[str, Any]:
         config_text = get_node_config_for(node)
         h = str(node.get("remote_host") or node.get("ip"))
         p = parse_int(node.get("remote_port"))
-        fallback_ping = parse_int(node.get("ping"))
 
     temp_path = test_config_path(node_id)
     try:
@@ -5383,7 +5404,7 @@ def test_node_by_id(node_id: str) -> dict[str, Any]:
     except Exception as e:
         raise RuntimeError(f"Failed to write temp config file: {e}")
 
-    latency = vpn_utils.ping_latency_ms(h, p, fallback_ping)
+    latency = vpn_utils.ping_latency_ms(h, p)
     
     idx = None
     try:
@@ -5466,7 +5487,6 @@ def test_multiple_nodes(node_ids: list[str], target_available: int | None = None
         config_text = get_node_config_for(n_info)
         h = str(n_info.get("remote_host") or n_info.get("ip"))
         p = parse_int(n_info.get("remote_port"))
-        fallback_ping = parse_int(n_info.get("ping"))
 
         temp_path = test_config_path(node_id)
         try:
@@ -5481,7 +5501,7 @@ def test_multiple_nodes(node_ids: list[str], target_available: int | None = None
                 "probed_at": time.time(),
             }
 
-        latency = vpn_utils.ping_latency_ms(h, p, fallback_ping)
+        latency = vpn_utils.ping_latency_ms(h, p)
         tun_idx = None
         try:
             tun_idx = get_free_test_index()
@@ -5929,8 +5949,7 @@ def connect_node(node_id: str) -> str:
         try:
             ip = node.get("ip") or node.get("remote_host")
             port = parse_int(node.get("remote_port"))
-            fallback = parse_int(node.get("ping"))
-            latency = vpn_utils.ping_latency_ms(ip, port, fallback)
+            latency = vpn_utils.ping_latency_ms(ip, port)
             if latency > 0:
                 last_active_latency = latency
         except Exception:
@@ -8099,12 +8118,12 @@ INDEX_HTML = r"""<!doctype html>
     <div class="dropdown">
       <button id="github_btn" class="btn-primary" type="button" aria-expanded="false" aria-controls="github_dropdown" style="background: rgba(255, 255, 255, 0.08); border: 1px solid var(--border-color); color: var(--text-primary);">
         <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" fill="currentColor" viewBox="0 0 16 16" style="vertical-align: middle; margin-right: 4px;"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.012 8.012 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>
-        <span id="github_version_label">V1.3.2 正式版</span>
+        <span id="github_version_label">V1.3.3 正式版</span>
         <svg xmlns="http://www.w3.org/2000/svg" style="width:12px; height:12px; margin-left: 2px;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="3"><path stroke-linecap="round" stroke-linejoin="round" d="M19 9l-7 7-7-7" /></svg>
       </button>
       <div id="github_dropdown" class="dropdown-content github-dropdown">
         <div class="version-current">
-          <div id="current_version_label" class="version-current-label">V1.3.2 正式版</div>
+          <div id="current_version_label" class="version-current-label">V1.3.3 正式版</div>
           <div id="deployment_mode_label" class="version-current-meta">Python 源码部署 · 更新通道：main</div>
         </div>
         <div class="update-action-row">
@@ -8173,6 +8192,7 @@ INDEX_HTML = r"""<!doctype html>
       <option value="testing">检测中</option>
       <option value="unavailable">失效节点</option>
     </select>
+    <button id="scope_button" class="connect-btn" type="button" onclick="openScopeModal()">订阅范围</button>
     <div class="country-filter" id="country_filter">
       <button
         id="country_filter_button"
@@ -8330,6 +8350,21 @@ INDEX_HTML = r"""<!doctype html>
         </span>
         <button id="btn_next_page" class="connect-btn" style="height: 32px; padding: 0 10px;">下一页</button>
         <button id="btn_last_page" class="connect-btn" style="height: 32px; padding: 0 10px;">尾页</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="scope_modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="scope_modal_title" aria-hidden="true">
+    <div class="modal-content" tabindex="-1" style="max-width:640px; width:calc(100% - 32px);">
+      <h3 id="scope_modal_title">订阅范围</h3>
+      <div id="scope_options" style="display:grid; grid-template-columns:repeat(auto-fit,minmax(120px,1fr)); gap:8px; max-height:45vh; overflow:auto;"></div>
+      <label for="scope_extra_codes" class="form-label">添加其他国家代码（两个字母，如 US，多个用逗号分隔；输入的代码与勾选一起构成保存的范围）</label>
+      <input id="scope_extra_codes" class="input-field" type="text">
+      <p>全不选表示全部国家；视图筛选不变，新加入的国家请在筛选里勾选后才显示。</p>
+      <div id="scope_feedback" role="status" aria-live="polite"></div>
+      <div style="display:flex; gap:8px; justify-content:flex-end; margin-top:16px;">
+        <button id="scope_cancel" type="button" class="connect-btn" onclick="closeScopeModal()">取消</button>
+        <button id="scope_save" type="button" class="btn-primary" onclick="saveScope()">保存</button>
       </div>
     </div>
   </div>
@@ -8627,7 +8662,6 @@ const pageSize = 50;
 let currentPageNodes = [];
 let selectedDiscoveryCountries = new Set();
 let discoveryCountriesInitialized = false;
-let discoveryCountriesDirty = false;
 let countryFilterSignature = "";
 let lastNodesSnapshotSignature = "";
 let lastStateSnapshotSignature = "";
@@ -8697,6 +8731,7 @@ function closeActiveModal() {
   else if (activeModalId === "vps_recommend_modal") closeVpsModal();
   else if (activeModalId === "gateway_modal") closeGatewayModal();
   else if (activeModalId === "logs_modal") closeLogsModal();
+  else if (activeModalId === "scope_modal") closeScopeModal();
 }
 document.querySelectorAll(".modal").forEach(modal => {
   modal.addEventListener("mousedown", event => {
@@ -8859,7 +8894,7 @@ function nodeLatencyHtml(node) {
 }
 
 function syncDiscoveryCountriesFromState() {
-  if (discoveryCountriesInitialized && discoveryCountriesDirty) return;
+  if (discoveryCountriesInitialized) return;
   const saved = Array.isArray(state.discovery_countries) ? state.discovery_countries : [];
   selectedDiscoveryCountries = new Set(
     saved
@@ -8940,7 +8975,6 @@ function toggleDiscoveryCountry(input) {
   if (!/^[A-Z]{2}$/.test(code)) return;
   if (input.checked) selectedDiscoveryCountries.add(code);
   else selectedDiscoveryCountries.delete(code);
-  discoveryCountriesDirty = true;
   currentPage = 1;
   updateCountryFilterLabel();
   render();
@@ -8949,7 +8983,6 @@ function toggleDiscoveryCountry(input) {
 function clearDiscoveryCountries(event) {
   if (event) event.stopPropagation();
   selectedDiscoveryCountries.clear();
-  discoveryCountriesDirty = true;
   document.querySelectorAll(".country-option-input").forEach(input => {
     input.checked = false;
   });
@@ -9016,7 +9049,7 @@ function stableSortNodes() {
 function render(){
   updateRetainedPoolVisibilityUI();
   updateRetainedPoolEnabledUI();
-  const versionLabel = state.app_version_label || "V1.3.2 正式版";
+  const versionLabel = state.app_version_label || "V1.3.3 正式版";
   if ($("github_version_label")) $("github_version_label").textContent = versionLabel;
   if ($("current_version_label")) $("current_version_label").textContent = versionLabel;
   if ($("deployment_mode_label")) {
@@ -9677,18 +9710,15 @@ $("refresh").onclick=async()=>{
     const response = await fetchWithTimeout("./api/refresh_nodes",{
       method:"POST",
       headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({
-        discovery_countries: Array.from(selectedDiscoveryCountries).sort()
-      })
+      body:JSON.stringify({})
     }, 25000);
     const result = await readJsonResponse(response, "节点更新启动失败");
     if (!response.ok || !result.ok) {
       throw new Error(result.error || "节点更新启动失败");
     }
-    state.discovery_countries = Array.isArray(result.discovery_countries)
-      ? result.discovery_countries
-      : Array.from(selectedDiscoveryCountries);
-    discoveryCountriesDirty = false;
+    if (Array.isArray(result.discovery_countries)) {
+      state.discovery_countries = result.discovery_countries;
+    }
     await load();
     startRefreshPolling();
   }
@@ -10498,6 +10528,44 @@ function populateRoutingCountries() {
   }
 }
 
+let scopeSelectedCountries = new Set();
+function closeScopeModal() { hideModal("scope_modal"); }
+function openScopeModal() {
+  const saved = Array.isArray(state.discovery_countries) ? state.discovery_countries : [];
+  scopeSelectedCountries = new Set(saved.map(code => String(code || "").trim().toUpperCase()).filter(code => /^[A-Z]{2}$/.test(code)));
+  const countries = new Map();
+  nodes.forEach(node => {
+    const code = String(node && node.country_short || "").trim().toUpperCase();
+    if (/^[A-Z]{2}$/.test(code)) countries.set(code, translateCountry(node.country) || code);
+  });
+  saved.forEach(code => { const normalized = String(code || "").trim().toUpperCase(); if (/^[A-Z]{2}$/.test(normalized) && !countries.has(normalized)) countries.set(normalized, ""); });
+  const options = Array.from(countries.entries()).sort((a,b) => a[1].localeCompare(b[1], "zh-CN") || a[0].localeCompare(b[0]));
+  $("scope_options").innerHTML = options.map(([code,name]) => `<label><input class="scope-option-input" type="checkbox" value="${esc(code)}" ${scopeSelectedCountries.has(code) ? "checked" : ""}> ${name ? `${esc(name)} (${esc(code)})` : esc(code)}</label>`).join("");
+  $("scope_extra_codes").value = "";
+  $("scope_feedback").textContent = "";
+  $("scope_cancel").textContent = "取消";
+  $("scope_options").querySelectorAll(".scope-option-input").forEach(input => input.onchange = () => input.checked ? scopeSelectedCountries.add(input.value) : scopeSelectedCountries.delete(input.value));
+  showModal("scope_modal");
+}
+async function saveScope() {
+  const button = $("scope_save");
+  const feedback = $("scope_feedback");
+  const extra = $("scope_extra_codes").value.split(/[\s,，]+/).filter(Boolean).map(code => code.trim().toUpperCase());
+  if (extra.some(code => !/^[A-Z]{2}$/.test(code))) { feedback.textContent = "每个国家代码都应为两个英文字母。"; return; }
+  const codes = Array.from(new Set([...scopeSelectedCountries, ...extra])).sort();
+  button.disabled = true;
+  try {
+    const response = await fetchWithTimeout("./api/refresh_nodes", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({discovery_countries:codes})}, 25000);
+    const result = await readJsonResponse(response, "订阅范围保存失败");
+    if (!response.ok || !result.ok) throw new Error(result.error || "订阅范围保存失败");
+    state.discovery_countries = Array.isArray(result.discovery_countries) ? result.discovery_countries : codes;
+    feedback.textContent = result.message === "节点维护任务正在运行，国家范围已保存并将在下一轮生效" ? result.message : ("已保存订阅范围。" + (codes.length ? "" : "当前为全部国家"));
+    $("scope_cancel").textContent = "关闭";
+    await load();
+  } catch (error) { feedback.textContent = error.message; }
+  finally { button.disabled = false; }
+}
+
 function openCredentialsModal() {
   $("credentials_error").style.display = "none";
   $("credentials_success").style.display = "none";
@@ -11254,9 +11322,8 @@ def active_node_pinger() -> None:
                 if node:
                     ip = node.get("ip") or node.get("remote_host")
                     port = parse_int(node.get("remote_port"))
-                    fallback = parse_int(node.get("ping"))
                     if ip:
-                        latency = vpn_utils.ping_latency_ms(ip, port, fallback)
+                        latency = vpn_utils.ping_latency_ms(ip, port)
                         if latency > 0:
                             set_state(active_node_latency=f"{latency} ms")
                         else:
@@ -11448,17 +11515,17 @@ class Handler(BaseHTTPRequestHandler):
                     now = time.time()
                     if now - last_active_ping_time > 15.0:
                         last_active_ping_time = now
-                        def bg_ping(ip_addr: str, port: int, fallback: int) -> None:
+                        def bg_ping(ip_addr: str, port: int) -> None:
                             global last_active_latency
                             try:
-                                latency = vpn_utils.ping_latency_ms(ip_addr, port, fallback)
+                                latency = vpn_utils.ping_latency_ms(ip_addr, port)
                                 if latency > 0:
                                     last_active_latency = latency
                             except Exception:
                                 pass
                         threading.Thread(
                             target=bg_ping, 
-                            args=(ip, parse_int(active_node.get("remote_port")), parse_int(active_node.get("ping"))),
+                            args=(ip, parse_int(active_node.get("remote_port"))),
                             daemon=True
                         ).start()
                     if last_active_latency > 0:
