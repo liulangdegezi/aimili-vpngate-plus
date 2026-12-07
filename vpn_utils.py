@@ -703,6 +703,10 @@ def diagnose_openvpn_failure(log_tail: list[str]) -> tuple[int, str]:
     if "command not found" in joined_log or "no such file or directory" in joined_log:
         return 2001, "[ERR_OVPN_CMD_NOT_FOUND] 未找到 openvpn 命令。原因: 系统中未安装 OpenVPN 软件，或环境变量 PATH 不正确。"
     
+    for _line in log_tail:
+        _low = _line.lower()
+        if "tunsetiff" in _low and "device or resource busy" in _low and "errno=16" in _low:
+            return 2009, "[ERR_OVPN_TUN_NOT_AVAILABLE] TUN 设备正被占用。原因：目标 TUN 设备正被另一个进程占用（例如面板探测与抽查驱动同时分到了同一个 tun 口），不是缺少 tun 内核模块、也不是容器未授权。请稍后重试；若反复出现，请检查是否有多个探测进程同时运行。"
     if "cannot allocate tun" in joined_log or "cannot open tun/tap dev" in joined_log or "cannot ioctl" in joined_log or "cannot allocate tun/tap dev" in joined_log or "dev/net/tun" in joined_log or "operation not permitted" in joined_log:
         return 2009, "[ERR_OVPN_TUN_NOT_AVAILABLE] 无法创建或访问虚拟网卡 (TUN 设备)。原因: ① 缺少 tun 内核模块；② 当前运行在容器(如 LXC/OpenVZ/Docker)中且宿主机未授予网卡创建权限/未启用 CAP_NET_ADMIN 权限；③ `/dev/net/tun` 文件权限不足；④ 未使用 root 用户运行。如果是 Docker，请添加 `--cap-add=NET_ADMIN` 和 `--device=/dev/net/tun` 参数重新运行。"
         

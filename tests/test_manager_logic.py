@@ -912,8 +912,8 @@ class ManagerLogicTests(unittest.TestCase):
         self.assertEqual(519, entries[-1]["index"])
 
     def test_web_update_controls_only_expose_stable_main_channel(self) -> None:
-        self.assertEqual("1.3.3", manager.APP_VERSION)
-        self.assertEqual("V1.3.3 正式版", manager.APP_VERSION_LABEL)
+        self.assertEqual("1.3.4", manager.APP_VERSION)
+        self.assertEqual("V1.3.4 正式版", manager.APP_VERSION_LABEL)
         self.assertIn("检测更新", manager.INDEX_HTML)
         self.assertIn("/api/check_update", manager.INDEX_HTML)
         self.assertIn("/tree/main", manager.INDEX_HTML)
@@ -997,7 +997,7 @@ class ManagerLogicTests(unittest.TestCase):
             result = manager.check_latest_release()
 
         self.assertFalse(result["update_available"])
-        self.assertEqual("V1.3.3 正式版", result["current_version_label"])
+        self.assertEqual("V1.3.4 正式版", result["current_version_label"])
 
     def test_latest_release_check_no_release_returns_current_without_error(self) -> None:
         import io
@@ -1016,7 +1016,7 @@ class ManagerLogicTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertTrue(result["no_release"])
         self.assertFalse(result["update_available"])
-        self.assertEqual("1.3.3", result["current_version"])
+        self.assertEqual("1.3.4", result["current_version"])
 
     def test_full_sweep_order_fixed_ip_first(self) -> None:
         nodes = [
@@ -1818,18 +1818,18 @@ class CodeUpdateTests(unittest.TestCase):
             _, kwargs = popen_mock.call_args
             self.assertTrue(kwargs.get("start_new_session"))
 
-    def test_version_sync_1_3_3(self) -> None:
-        self.assertEqual("1.3.3", manager.APP_VERSION)
-        self.assertEqual("V1.3.3 正式版", manager.APP_VERSION_LABEL)
-        self.assertIn("V1.3.3 正式版", manager.INDEX_HTML)
+    def test_version_sync_1_3_4(self) -> None:
+        self.assertEqual("1.3.4", manager.APP_VERSION)
+        self.assertEqual("V1.3.4 正式版", manager.APP_VERSION_LABEL)
+        self.assertIn("V1.3.4 正式版", manager.INDEX_HTML)
         install_text = (manager.ROOT_DIR / "install.sh").read_text(encoding="utf-8")
-        self.assertIn('"1.3.3"', install_text)
+        self.assertIn('"1.3.4"', install_text)
         self.assertNotIn('"1.3.2"', install_text)
         compose_text = (manager.ROOT_DIR / "compose.yaml").read_text(encoding="utf-8")
-        self.assertIn(":1.3.3", compose_text)
+        self.assertIn(":1.3.4", compose_text)
         self.assertNotIn("1.3.2", compose_text)
         version_text = (manager.ROOT_DIR / "VERSION").read_text(encoding="utf-8").strip()
-        self.assertEqual("1.3.3", version_text)
+        self.assertEqual("1.3.4", version_text)
         changelog = (manager.ROOT_DIR / "CHANGELOG.md").read_text(encoding="utf-8")
         self.assertIn("## V1.3.3（2026-11-30，已发布正式版 v1.3.3）", changelog)
         self.assertIn("## V1.3.2（2026-11-19，已发布正式版 v1.3.2）", changelog)
@@ -9193,3 +9193,133 @@ class Snapshot133EndpointTests(unittest.TestCase):
         self.assertTrue(fake.call_args_list, "ping_latency_ms was never called")
         for call in fake.call_args_list:
             self.assertEqual(2, len(call.args))
+
+
+class Plus134TunTests(unittest.TestCase):
+    """1.3.4 §四.3: TUN allocation checks system occupancy + errno=16 diagnosis."""
+
+    def _save_and_clear_test_indexes(self):
+        saved = set(manager.active_test_indexes)
+        manager.active_test_indexes.clear()
+        return saved
+
+    def _restore_test_indexes(self, saved):
+        manager.active_test_indexes.clear()
+        manager.active_test_indexes.update(saved)
+
+    def test_get_free_test_index_skips_system_occupied_tun(self):
+        """T-3a (discriminating): system-occupied tun2 is skipped, returns 3."""
+        saved = self._save_and_clear_test_indexes()
+        try:
+            with mock.patch.object(
+                manager.os.path, "exists",
+                side_effect=lambda p: p == "/sys/class/net/tun2",
+            ):
+                result = manager.get_free_test_index()
+            self.assertEqual(3, result)
+            self.assertNotIn(2, manager.active_test_indexes)
+        finally:
+            self._restore_test_indexes(saved)
+
+    def test_get_free_test_index_raises_when_all_occupied(self):
+        """T-3b (discriminating): all system TUNs occupied raises RuntimeError."""
+        saved = self._save_and_clear_test_indexes()
+        try:
+            with mock.patch.object(manager.os.path, "exists", return_value=True):
+                with self.assertRaises(RuntimeError):
+                    manager.get_free_test_index()
+        finally:
+            self._restore_test_indexes(saved)
+
+    def test_get_free_test_index_concurrent_allocation_unique(self):
+        """T-3c (guard): two threads get distinct indexes."""
+        saved = self._save_and_clear_test_indexes()
+        try:
+            results = []
+
+            def _alloc():
+                results.append(manager.get_free_test_index())
+
+            with mock.patch.object(manager.os.path, "exists", return_value=False):
+                t1 = threading.Thread(target=_alloc)
+                t2 = threading.Thread(target=_alloc)
+                t1.start()
+                t2.start()
+                t1.join()
+                t2.join()
+            self.assertEqual(2, len(results))
+            self.assertEqual(2, len(set(results)))
+            for idx in results:
+                self.assertIn(idx, manager.active_test_indexes)
+            for idx in results:
+                manager.release_test_index(idx)
+        finally:
+            self._restore_test_indexes(saved)
+
+    def test_diagnose_errno16_reports_tun_in_use(self):
+        """T-3d (discriminating): exact canary errno=16 line reports TUN in use."""
+        code, message = manager.vpn_utils.diagnose_openvpn_failure(
+            ["ERROR: Cannot ioctl TUNSETIFF tun2: Device or resource busy (errno=16)"])
+        self.assertEqual(2009, code)
+        self.assertIn("TUN 设备正被占用", message)
+        self.assertIn("不是缺少 tun 内核模块", message)
+        # Tag pin (hardening, Claude code-review P2-2): the machine-readable tag
+        # drives is_systemic_probe_failure, so it must be asserted, not assumed.
+        self.assertIn("[ERR_OVPN_TUN_NOT_AVAILABLE]", message)
+        # Timestamp-prefixed variant (Claude v3 P2-2): same line with a prefix.
+        code2, message2 = manager.vpn_utils.diagnose_openvpn_failure(
+            ["2026-12-01 10:00:00 ERROR: Cannot ioctl TUNSETIFF tun2: Device or resource busy (errno=16)"])
+        self.assertEqual(2009, code2)
+        self.assertIn("TUN 设备正被占用", message2)
+        self.assertIn("[ERR_OVPN_TUN_NOT_AVAILABLE]", message2)
+
+    def test_diagnose_generic_tun_failure_unchanged(self):
+        """T-3e (guard): generic TUN failures stay generic 2009."""
+        for line in ["Cannot allocate TUN/TAP dev dynamically",
+                     "Cannot open /dev/net/tun: Permission denied"]:
+            code, message = manager.vpn_utils.diagnose_openvpn_failure([line])
+            self.assertEqual(2009, code)
+            self.assertIn("缺少 tun 内核模块", message)
+
+    def test_diagnose_nonbusy_tunsetiff_stays_generic(self):
+        """T-3f (guard): non-busy TUNSETIFF and split-line tokens stay generic."""
+        code, message = manager.vpn_utils.diagnose_openvpn_failure(
+            ["ERROR: Cannot ioctl TUNSETIFF tun3: Operation not permitted"])
+        self.assertEqual(2009, code)
+        self.assertIn("缺少 tun 内核模块", message)
+        self.assertNotIn("正被占用", message)
+        # Split-line: the three tokens on different lines must not match.
+        code2, message2 = manager.vpn_utils.diagnose_openvpn_failure(
+            ["ERROR: Cannot ioctl TUNSETIFF tun2: failed",
+             "Device or resource busy (errno=16)"])
+        self.assertEqual(2009, code2)
+        self.assertNotIn("正被占用", message2)
+
+    def test_diagnose_missing_busy_token_stays_generic(self):
+        """T-3g (hardening, Claude code-review P2-3): tunsetiff + errno=16 without
+        'device or resource busy' must stay generic. Pins the busy token."""
+        code, message = manager.vpn_utils.diagnose_openvpn_failure(
+            ["ERROR: Cannot ioctl TUNSETIFF tun2: errno=16"])
+        self.assertEqual(2009, code)
+        self.assertIn("缺少 tun 内核模块", message)
+        self.assertNotIn("正被占用", message)
+
+    def test_diagnose_missing_errno16_token_stays_generic(self):
+        """T-3h (hardening, Claude code-review P2-3): tunsetiff + 'device or resource
+        busy' without 'errno=16' must stay generic. Pins the errno=16 token."""
+        code, message = manager.vpn_utils.diagnose_openvpn_failure(
+            ["ERROR: Cannot ioctl TUNSETIFF tun2: Device or resource busy"])
+        self.assertEqual(2009, code)
+        self.assertIn("缺少 tun 内核模块", message)
+        self.assertNotIn("正被占用", message)
+
+    def test_get_free_test_index_lower_bound_is_two(self):
+        """T-3i (hardening, Claude code-review P2-3): with no system TUN occupied
+        and an empty active set, allocation returns 2. Pins the range start."""
+        saved = self._save_and_clear_test_indexes()
+        try:
+            with mock.patch.object(manager.os.path, "exists", return_value=False):
+                result = manager.get_free_test_index()
+            self.assertEqual(2, result)
+        finally:
+            self._restore_test_indexes(saved)

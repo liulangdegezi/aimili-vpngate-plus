@@ -106,7 +106,7 @@ docker compose up -d
 docker logs -f aimilivpn
 ```
 
-イメージ：`ghcr.io/liulangdegezi/aimili-vpngate-plus:1.3.3`
+イメージ：`ghcr.io/liulangdegezi/aimili-vpngate-plus:1.3.4`
 
 更新：
 
@@ -131,7 +131,7 @@ docker run -d \
   -e LOCAL_PROXY_HOST=127.0.0.1 \
   -e LOCAL_PROXY_PORT=7928 \
   -v aimilivpn-data:/data \
-  ghcr.io/liulangdegezi/aimili-vpngate-plus:1.3.3
+  ghcr.io/liulangdegezi/aimili-vpngate-plus:1.3.4
 ```
 
 </details>

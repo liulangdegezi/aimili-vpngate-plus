@@ -222,9 +222,9 @@ def get_app_version():
     try:
         with open(os.path.join(INSTALL_DIR, "VERSION"), "r", encoding="utf-8") as f:
             version = f.read().strip().lstrip("vV")
-        return version or "1.3.3"
+        return version or "1.3.4"
     except Exception:
-        return "1.3.3"
+        return "1.3.4"
 
 def load_ui_cfg():
     import json
