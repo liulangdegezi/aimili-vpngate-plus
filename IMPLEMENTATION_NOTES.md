@@ -27,8 +27,7 @@
   IP 类型、连接配置、最后可见/最后成功时间、归档时间、删除原因），归档文件上限
   1000 条。四个删除路径全部先归档：宽限期满、保留池超限、节点列表 1000 条截断、
   存活清理。
-- **容量控制**：观察期节点超过 500 条时，按最后可见时间最久先归档淘汰；活动 /
-  收藏 / 正常节点不受该上限影响。
+- **容量控制**：观察期节点超过 500 条时，按最后成功时间最久先归档淘汰，最后成功时间相同时按最后可见时间最久（决胜键）；评分不作淘汰键（评分纯展示，评分门禁已于 2026-11-09 销项）。活动 / 收藏 / 正常节点不受该上限影响。
 - **存活清理**（`sweep_retained_nodes`，每 12 小时最多跑一次，时间戳记在 state）：
   仅删除同时满足“失败次数 + 陈旧度”双门槛的观察期节点——TCP 节点失败 ≥3 次且
   24 小时未见，非 TCP 节点连续失败 ≥5 次且 72 小时未见；活动、收藏、黑名单、
@@ -148,3 +147,7 @@
    `retained_archive.json`），首推前仍需人工确认无凭据文件混入。
 6. **一键安装验证**：转公开后，在干净 VPS 上跑一键安装命令，确认面板可打开、
    `ml` 命令可用、刷新/收藏/切换流程正常，再对外分享。
+
+## AimiliVPN 1.3.5 snapshot parser evidence (scheme v4.1)
+
+The local snapshot parser retains its 1.3.3 performance and validated-config reuse changes. The upstream diff attachment exists in the review record at `hidden_files/review135/snapshot_utils_upstream_diff.txt` in the goal workspace, but it is not part of this repository tree. Available comparison found matching behavior for LF/CRLF feeds, missing leading star, and BOM. Lone-CR, VT, U+2028, and NEL separators are accepted upstream but rejected locally. Both parsers accept a newline in a quoted field but produce different parsed values.

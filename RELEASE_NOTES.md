@@ -1,9 +1,13 @@
-# AimiliVPN V1.3.4 正式版
+# AimiliVPN V1.3.5
 
-- 改进：镜像发布失败自动等 30 秒重试一次。镜像发布工作流已同步上游 v2.1.10（72 行），发布环节偶发失败时自动等 30 秒再试一次，失败邮件有望减少。重试只针对发布环节的偶发失败；持续性失败（如权限问题）重试也救不了，仍需人工处理。
-- 改进：TUN 口被占用时的报错文案改准确。原来会误报“缺少 tun 内核模块／容器未授权”，现在明确说“TUN 设备正被占用”，并提示检查是否有多个探测同时运行。报错码与机器标签不变，仍是 2009 与 `[ERR_OVPN_TUN_NOT_AVAILABLE]`。
-- 未变：面板、拉取链、代理／后端逻辑全没动；版本号与报错文案以外，行为与 1.3.3 完全一致。
-- 兼容：无数据格式变更，可从 1.3.3 或更早版本直接升级。
-- 回滚须知：从 1.2.6 起，节点配置改存独立配置仓、节点表不再内嵌配置全文；从本版或 1.2.6/1.2.7/1.2.8/1.2.9/1.3.0/1.3.1/1.3.2/1.3.3 回滚到 1.2.5 或更早版本时，旧版代码读到的节点表不带配置全文，试连与连接需等一轮重新拉取、待节点配置恢复后才能正常工作，回滚前请知悉（此条自 1.2.6 起适用）。
-- 内部：测试新增 TUN 分配与 errno=16 诊断 9 项（T-3a～T-3i，含加固）；全套 380 项通过。
-- 工作流说明：镜像工作流已同步上游 v2.1.10（72 行）；真实运行在合并后由 push 触发验证，发布前不宣称已通过。
+- The panel binds to 127.0.0.1 by default on fresh installations. Existing saved host settings and Compose's explicit 0.0.0.0 binding are preserved. Startup warns when the panel binds outside localhost.
+- Snapshot fetches retry transient failures once and preserve rejected response bytes with row, skipped-row, byte-count, and SHA-256 evidence. Invalid Content-Length responses follow the transient transport-failure path.
+- Automatic probe exemptions feed a persisted local-fault circuit breaker for both scheduled and refill probes. Recovery checks run immediately after a paused restart; escalation applies only to a second pause within 24 hours.
+- Login retry reservations are bounded to 30 seconds and return a retry response without tying up request threads. Only failed credentials increase the failure count; successful login clears it.
+- TUN allocation logs are written outside the index lock, and release records carry the diagnosed OpenVPN error code.
+- Local snapshot parsing accepts LF and CRLF equivalently and rejects snapshots separated only by lone CR characters. These behaviors are pinned by local parser tests; no upstream differential parser tests are claimed.
+
+- Known test-coverage gaps: real-socket truncated-response handling, mirror retry/age paths, and parallel-login behavior are not covered by automated tests in this release.
+- Cross-process TUN allocation locking (flock) is conditional: allocation logs will be observed for two weeks after release, and locking will only be added in a patch release if two-sided collision evidence appears.
+
+No node-table or configuration-store format changes are included. Existing installations can upgrade directly from 1.3.4 or earlier.

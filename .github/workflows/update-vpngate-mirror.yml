@@ -38,6 +38,13 @@ jobs:
           python-version: "3.11"
       - name: Fetch and validate VPNGate snapshot
         run: python scripts/build_vpngate_mirror.py --output-dir _site
+      - name: Preserve rejected snapshot for offline review
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rejected-vpngate-snapshot
+          path: _site/rejected-snapshot.bin
+          if-no-files-found: ignore
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5
         with:
           name: ${{ steps.artifact.outputs.name }}

@@ -32,6 +32,7 @@ from typing import Any, Callable
 import concurrent.futures
 import sys
 import uuid
+from datetime import datetime, timezone
 
 class DualStackHTTPServer(ThreadingHTTPServer):
     def __init__(self, server_address, RequestHandlerClass, bind_and_activate=True):
@@ -134,7 +135,7 @@ OPENVPN_AUTH_USER = os.environ.get("OPENVPN_AUTH_USER", "vpn")
 OPENVPN_AUTH_PASS = os.environ.get("OPENVPN_AUTH_PASS", "vpn")
 LOCAL_PROXY_HOST = os.environ.get("LOCAL_PROXY_HOST", "127.0.0.1")
 LOCAL_PROXY_PORT = env_int("LOCAL_PROXY_PORT", 7928, 1, 65535)
-UI_HOST = os.environ.get("UI_HOST", "::")
+UI_HOST = os.environ.get("UI_HOST", "127.0.0.1")
 UI_PORT = env_int("UI_PORT", 8787, 1, 65535)
 INVALID_BACKOFF_SECONDS = env_int("INVALID_BACKOFF_SECONDS", 30 * 60, 1)
 
@@ -213,7 +214,7 @@ UPDATE_COMMAND = (
 )
 
 ROOT_DIR = Path(sys.executable).resolve().parent if globals().get("__compiled__") else Path(__file__).resolve().parent
-DEFAULT_APP_VERSION = "1.3.4"
+DEFAULT_APP_VERSION = "1.3.5"
 try:
     _version_text = (ROOT_DIR / "VERSION").read_text(encoding="utf-8").strip()
 except OSError:
@@ -236,6 +237,7 @@ NODES_FILE = DATA_DIR / "nodes.json"
 # period or liveness thresholds (config + last-seen / last-success times).
 RETAINED_ARCHIVE_FILE = DATA_DIR / "retained_archive.json"
 STATE_FILE = DATA_DIR / "state.json"
+PROBE_PAUSE_FILE = DATA_DIR / "probe_pause.json"
 AUTH_FILE = DATA_DIR / "vpngate_auth.txt"
 UPSTREAM_PROXY_AUTH_FILE = DATA_DIR / "upstream_proxy_auth.txt"
 BLACKLIST_FILE = DATA_DIR / "blacklist.json"
@@ -243,6 +245,19 @@ API_CACHE_FILE = DATA_DIR / "api_snapshot.csv"
 API_CACHE_META_FILE = DATA_DIR / "api_snapshot.meta.json"
 BUNDLED_SNAPSHOT_FILE = ROOT_DIR / "mirror" / "vpngate.csv"
 WEB_LOG_MAX_ENTRIES = 500
+
+# G: automatic probing circuit breaker. State lives outside nodes.json so
+# local failures can never become node metadata.
+PROBE_PAUSE_WINDOW_SECONDS = 24 * 3600
+PROBE_PAUSE_EVENT_CAP = 10
+PROBE_PAUSE_RECHECK_SECONDS = 60
+probe_pause_lock = threading.RLock()
+probe_pause_state: dict[str, Any] = {
+    "paused": False, "reason": "", "started_at": 0.0, "events": [],
+    "episode": 0, "continuous_since": 0.0, "recheck_successes": 0,
+}
+_probe_pause_state_loaded = False
+probe_recheck_thread: threading.Thread | None = None
 
 lock = threading.RLock()
 maintenance_lock = threading.Lock()
@@ -288,6 +303,41 @@ background_refill_cancel_event = threading.Event()
 connection_priority_event = threading.Event()
 background_refill_thread: threading.Thread | None = None
 active_sessions: dict[str, float] = {}
+_login_backoff_lock = threading.Lock()
+_login_backoff: dict[tuple[str, str], tuple[int, float, float]] = {}
+
+
+def reserve_login_slot(client_address: str) -> tuple[tuple[str, str], float]:
+    """Reserve a serialized login slot; returns its key and required delay."""
+    now = time.time()
+    key = (client_address, "/api/login")
+    with _login_backoff_lock:
+        for old_key, (_, _, touched) in list(_login_backoff.items()):
+            if now - touched >= 3600:
+                _login_backoff.pop(old_key, None)
+        if key not in _login_backoff and len(_login_backoff) >= 4096:
+            oldest = min(_login_backoff, key=lambda item: _login_backoff[item][2])
+            _login_backoff.pop(oldest, None)
+        failures, next_at, _ = _login_backoff.get(key, (0, 0.0, now))
+        delay = min(30.0, max(0.0, next_at - now))
+        interval = min(30, 2 ** min(failures, 5))
+        scheduled_at = min(now + 30.0, max(now, next_at) + interval)
+        _login_backoff[key] = (failures, scheduled_at, now)
+    return key, delay
+
+
+def record_login_failure(key: tuple[str, str]) -> None:
+    now = time.time()
+    with _login_backoff_lock:
+        failures, next_at, _ = _login_backoff.get(key, (0, now, now))
+        failures = min(failures + 1, 6)
+        interval = min(30, 2 ** (failures - 1))
+        _login_backoff[key] = (failures, min(now + 30.0, max(now, next_at) + interval), now)
+
+
+def clear_login_backoff(key: tuple[str, str]) -> None:
+    with _login_backoff_lock:
+        _login_backoff.pop(key, None)
 active_openvpn_process: subprocess.Popen[str] | None = None
 pending_openvpn_process: subprocess.Popen[str] | None = None
 active_connection_cancel_event: threading.Event | None = None
@@ -845,6 +895,173 @@ def set_state(**updates: Any) -> None:
         state.update(updates)
         write_json(STATE_FILE, state)
 
+
+def _probe_pause_save() -> None:
+    payload = dict(probe_pause_state)
+    payload["events"] = list(payload.get("events") or [])
+    try:
+        DATA_DIR.mkdir(exist_ok=True, parents=True)
+        write_json(PROBE_PAUSE_FILE, payload)
+    except Exception as exc:
+        log_to_json("ERROR", "Probe", f"写入探测暂停状态失败: {exc}")
+
+
+def load_probe_pause_state() -> dict[str, Any]:
+    """Load G state once; subsequent reads preserve concurrent in-memory events."""
+    global probe_pause_state, _probe_pause_state_loaded
+    with probe_pause_lock:
+        if _probe_pause_state_loaded:
+            return dict(probe_pause_state)
+        _probe_pause_state_loaded = True
+        if not PROBE_PAUSE_FILE.exists():
+            probe_pause_state = {"paused": False, "reason": "", "started_at": 0.0,
+                                 "events": [], "episode": 0, "continuous_since": 0.0,
+                                 "recheck_successes": 0}
+            return dict(probe_pause_state)
+        try:
+            raw = read_json(PROBE_PAUSE_FILE, None)
+            if not isinstance(raw, dict) or not isinstance(raw.get("events", []), list):
+                raise ValueError("invalid pause state")
+            probe_pause_state = {"paused": bool(raw.get("paused")),
+                                 "reason": str(raw.get("reason") or ""),
+                                 "started_at": float(raw.get("started_at") or 0),
+                                 "events": [float(x) for x in raw.get("events", [])],
+                                 "episode": int(raw.get("episode") or 0),
+                                 "continuous_since": float(raw.get("continuous_since") or 0),
+                                 "recheck_successes": int(raw.get("recheck_successes") or 0)}
+        except Exception:
+            probe_pause_state = {"paused": True, "reason": "corrupt pause state",
+                                 "started_at": time.time(), "events": [], "episode": 1,
+                                 "continuous_since": time.time(), "recheck_successes": 0}
+            _probe_pause_save()
+        return dict(probe_pause_state)
+
+
+def probe_is_paused() -> bool:
+    with probe_pause_lock:
+        return bool(probe_pause_state.get("paused"))
+
+
+def _probe_prune_events(now: float) -> None:
+    probe_pause_state["events"] = [float(ts) for ts in probe_pause_state.get("events", [])
+                                    if now - float(ts) < PROBE_PAUSE_WINDOW_SECONDS]
+
+
+def _pause_probing(reason: str, now: float | None = None) -> None:
+    now = time.time() if now is None else now
+    with probe_pause_lock:
+        if not probe_pause_state.get("paused"):
+            previous_pause = float(probe_pause_state.get("started_at") or 0)
+            if previous_pause and now - previous_pause <= PROBE_PAUSE_WINDOW_SECONDS:
+                probe_pause_state["episode"] = int(probe_pause_state.get("episode") or 0) + 1
+            else:
+                probe_pause_state["episode"] = 1
+            probe_pause_state["started_at"] = now
+            probe_pause_state["recheck_successes"] = 0
+        probe_pause_state["paused"] = True
+        probe_pause_state["reason"] = reason
+        probe_pause_state["continuous_since"] = probe_pause_state.get("continuous_since") or now
+        _probe_pause_save()
+    set_state(probing_paused=True, probing_pause_reason=reason,
+              probing_pause_started_at=probe_pause_state["started_at"],
+              probing_pause_episode=probe_pause_state["episode"])
+    log_to_json("ERROR", "Probe", f"探测已暂停（local fault，episode {probe_pause_state['episode']}）: {reason}")
+
+
+def record_probe_exemption(reason: str, node_id: str = "", *, incident: bool = True,
+                           automatic: bool = True) -> bool:
+    """Record one incident and apply the dual cap. Returns whether paused."""
+    if not automatic:
+        return probe_is_paused()
+    now = time.time()
+    with probe_pause_lock:
+        _probe_prune_events(now)
+        if incident:
+            if not probe_pause_state.get("continuous_since"):
+                probe_pause_state["continuous_since"] = now
+            probe_pause_state["events"].append(now)
+        hit_window = len(probe_pause_state["events"]) >= PROBE_PAUSE_EVENT_CAP
+        continuous_since = float(probe_pause_state.get("continuous_since") or 0)
+        hit_continuous = bool(continuous_since) and now - continuous_since >= PROBE_PAUSE_WINDOW_SECONDS
+        _probe_pause_save()
+    log_to_json("WARNING", "Probe", json.dumps({"event": "exemption", "node_id": node_id,
+               "category": reason, "counter": None, "incident": incident}, ensure_ascii=False))
+    if hit_window or hit_continuous:
+        _pause_probing(reason, now)
+    return probe_is_paused()
+
+
+def probe_exemption_reason(result: dict[str, Any]) -> str:
+    if result.get("local_failure_category"):
+        return str(result["local_failure_category"])
+    provenance = result.get("provenance") or {}
+    if provenance.get("popen_exception") == "FileNotFoundError":
+        return "openvpn-command-missing"
+    if provenance.get("popen_exception"):
+        return "openvpn-start-local-failure"
+    if provenance.get("tunsetiff_line") and provenance.get("allocated_device"):
+        return "tun-allocation-busy"
+    return ""
+
+
+def probe_result_is_exempt(result: dict[str, Any]) -> bool:
+    return bool(probe_exemption_reason(result))
+
+
+def probe_recheck_once() -> bool:
+    """Exercise local prerequisites without selecting a node or touching counters."""
+    probe = CONFIG_DIR / ".probe_recheck"
+    idx = None
+    try:
+        CONFIG_DIR.mkdir(exist_ok=True, parents=True)
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink()
+        idx = get_free_test_index("", "recheck")
+        release_test_index(idx)
+        idx = None
+        if not shutil.which(OPENVPN_CMD):
+            raise FileNotFoundError(OPENVPN_CMD)
+        return True
+    except Exception as exc:
+        if idx is not None:
+            release_test_index(idx)
+        log_to_json("WARNING", "Probe", f"暂停状态重检失败: {exc}")
+        return False
+
+
+def probe_recheck_loop() -> None:
+    while True:
+        if not probe_is_paused():
+            time.sleep(PROBE_PAUSE_RECHECK_SECONDS)
+            continue
+        ok = probe_recheck_once()
+        with probe_pause_lock:
+            if ok:
+                probe_pause_state["recheck_successes"] = int(probe_pause_state.get("recheck_successes") or 0) + 1
+                recent_episode = (
+                    int(probe_pause_state.get("episode") or 0) >= 2
+                    and time.time() - float(probe_pause_state.get("started_at") or 0)
+                    <= PROBE_PAUSE_WINDOW_SECONDS
+                )
+                needed = 5 if recent_episode else 2
+                if probe_pause_state["recheck_successes"] >= needed:
+                    probe_pause_state.update({"paused": False, "reason": "", "events": [],
+                                              "continuous_since": 0.0})
+                    _probe_pause_save()
+                    set_state(probing_paused=False, probing_pause_reason="", probing_pause_started_at=0)
+                    log_to_json("INFO", "Probe", "本地故障恢复，探测已恢复")
+            else:
+                probe_pause_state["recheck_successes"] = 0
+                _probe_pause_save()
+
+
+def start_probe_recheck_timer() -> None:
+    global probe_recheck_thread
+    load_probe_pause_state()
+    if probe_recheck_thread is None or not probe_recheck_thread.is_alive():
+        probe_recheck_thread = threading.Thread(target=probe_recheck_loop, daemon=True, name="probe-recheck")
+        probe_recheck_thread.start()
+
 def read_nodes() -> list[dict[str, Any]]:
     raw = read_json(NODES_FILE, [])
     if not isinstance(raw, list):
@@ -1203,6 +1420,11 @@ def get_state() -> dict[str, Any]:
     # background checker's counter verbatim; nothing consumes these
     # fields for selection or switching decisions.
     state["proxy_consecutive_failures"] = int(consecutive_proxy_failures or 0)
+    pause = load_probe_pause_state()
+    state["probing_paused"] = bool(pause.get("paused"))
+    state["probing_pause_reason"] = pause.get("reason", "")
+    state["probing_pause_started_at"] = pause.get("started_at", 0)
+    state["probing_pause_episode"] = pause.get("episode", 0)
     state["proxy_failure_threshold"] = PROXY_FAILURE_THRESHOLD
     state["connection_display_status"] = connection_display_status(state)
     state.setdefault("api_url", API_URL)
@@ -3602,6 +3824,7 @@ def run_openvpn_until_ready(
     dev: str = "tun0",
     cancel_event: threading.Event | None = None,
     track_pending: bool = False,
+    provenance: dict[str, Any] | None = None,
 ) -> tuple[bool, str, subprocess.Popen[str] | None]:
     global pending_openvpn_process
     limit = timeout if timeout is not None else OPENVPN_TEST_TIMEOUT_SECONDS
@@ -3616,8 +3839,12 @@ def run_openvpn_until_ready(
             cwd=str(ROOT_DIR),
         )
     except FileNotFoundError:
+        if provenance is not None:
+            provenance["popen_exception"] = "FileNotFoundError"
         return False, "[错误代码 2001] [ERR_OVPN_CMD_NOT_FOUND] 未找到 openvpn 命令。原因: 系统未安装 openvpn，或 PATH 环境变量不正确。", None
     except OSError as exc:
+        if provenance is not None:
+            provenance["popen_exception"] = type(exc).__name__
         return False, f"[错误代码 2002] [ERR_OVPN_START_FAILED] openvpn 启动失败: {exc}。原因: 系统权限不足或配置冲突。", None
 
     if track_pending:
@@ -3673,6 +3900,16 @@ def run_openvpn_until_ready(
         if line:
             tail.append(line)
             tail = tail[-50:]
+            # Exemption provenance is captured only for OpenVPN's precise
+            # local ioctl failure naming the device allocated to this probe.
+            if provenance is not None:
+                match = re.fullmatch(
+                    rf"ERROR: Cannot ioctl TUNSETIFF {re.escape(dev)}: Device or resource busy \(errno=16\)",
+                    line.strip(), re.IGNORECASE,
+                )
+                if match:
+                    provenance["tunsetiff_line"] = line.strip()
+                    provenance["allocated_device"] = dev
             if keep_alive:
                 print(f"[OpenVPN] {line}", flush=True)
         lower = line.lower()
@@ -5270,12 +5507,17 @@ def _apply_probe_results(
         node = nodes_by_id.get(str(result.get("id") or ""))
         if node is None:
             continue
-        node.update(result)
+        clean_result = dict(result)
+        clean_result.pop("local_failure_category", None)
+        clean_result.pop("provenance", None)
+        node.update(clean_result)
         if result.get("probe_status") == "available":
             node["consecutive_failures"] = 0
             node["last_success_at"] = time.time()
-        elif result.get("probe_status") is not None:
+        elif result.get("probe_status") is not None and not probe_result_is_exempt(result):
             node["consecutive_failures"] = int(node.get("consecutive_failures") or 0) + 1
+        elif result.get("probe_status") is not None:
+            log_to_json("WARNING", "Probe", f"豁免节点失败计数: node={result.get('id')} category={probe_exemption_reason(result)} counter={node.get('consecutive_failures', 0)}")
 
 
 def current_fixed_node_id(ui_cfg: dict[str, Any]) -> str:
@@ -5370,18 +5612,40 @@ def reconnect_fixed_node_if_needed(ui_cfg: dict[str, Any]) -> bool:
 
 active_test_indexes = set()
 test_indexes_lock = threading.Lock()
+_test_index_metadata: dict[int, dict[str, Any]] = {}
 
-def get_free_test_index() -> int:
+def get_free_test_index(node_id: str = "", source: str = "probe") -> int:
+    selected = None
+    allocated = time.time()
     with test_indexes_lock:
         for idx in range(2, 100):
             if idx not in active_test_indexes and not os.path.exists(f"/sys/class/net/tun{idx}"):
                 active_test_indexes.add(idx)
-                return idx
-        raise RuntimeError("没有可用的 OpenVPN 测试网卡编号，请稍后重试")
+                _test_index_metadata[idx] = {"pid": os.getpid(), "node_id": node_id,
+                                             "start_time": allocated, "source": source}
+                selected = idx
+                break
+    if selected is not None:
+        log_to_json("INFO", "TUN", json.dumps({"event": "allocate", "pid": os.getpid(),
+                   "idx": selected, "node_id": node_id, "start_time": allocated,
+                   "end_time": None, "error_code": None, "source": source}))
+        return selected
+    raise RuntimeError("没有可用的 OpenVPN 测试网卡编号，请稍后重试")
 
-def release_test_index(idx: int) -> None:
+def release_test_index(idx: int, error_code: Any = None) -> None:
     with test_indexes_lock:
         active_test_indexes.discard(idx)
+        item = _test_index_metadata.pop(idx, {"pid": os.getpid(), "node_id": "", "start_time": time.time(), "source": "probe"})
+        ended = time.time()
+        log_to_json("INFO", "TUN", json.dumps({"event": "release", "pid": item["pid"],
+                   "idx": idx, "node_id": item["node_id"], "start_time": item["start_time"],
+                   "end_time": ended, "error_code": error_code, "source": item["source"]}))
+
+
+def openvpn_error_code(message: Any) -> str | None:
+    match = re.search(r"错误代码\s+(\d+)", str(message or ""))
+    return match.group(1) if match else None
+
 
 def test_config_path(node_id: str) -> Path:
     safe_id = safe_name(node_id)
@@ -5407,12 +5671,16 @@ def test_node_by_id(node_id: str) -> dict[str, Any]:
     latency = vpn_utils.ping_latency_ms(h, p)
     
     idx = None
+    release_error_code = None
+    provenance: dict[str, Any] = {}
     try:
-        idx = get_free_test_index()
-        ok, message, _ = run_openvpn_until_ready(str(temp_path), keep_alive=False, route_nopull=True, timeout=12, dev=f"tun{idx}")
+        idx = get_free_test_index(node_id, "manual-single")
+        ok, message, _ = run_openvpn_until_ready(str(temp_path), keep_alive=False, route_nopull=True, timeout=12, dev=f"tun{idx}", provenance=provenance)
+        if not ok:
+            release_error_code = openvpn_error_code(message)
     finally:
         if idx is not None:
-            release_test_index(idx)
+            release_test_index(idx, release_error_code)
         try:
             if temp_path.exists():
                 temp_path.unlink()
@@ -5441,6 +5709,8 @@ def test_node_by_id(node_id: str) -> dict[str, Any]:
             node["latency_ms"] = latency
             node["probe_status"] = "available" if ok else "unavailable"
             node["probe_message"] = message
+            node.pop("local_failure_category", None)
+            node.pop("provenance", None)
             node["probed_at"] = time.time()
             # Phase 1: per-node failure counters feed the retained-pool
             # liveness sweep (plan §三.5).
@@ -5448,7 +5718,10 @@ def test_node_by_id(node_id: str) -> dict[str, Any]:
                 node["consecutive_failures"] = 0
                 node["last_success_at"] = time.time()
             else:
-                node["consecutive_failures"] = int(node.get("consecutive_failures") or 0) + 1
+                if probe_result_is_exempt({"probe_message": message, "provenance": provenance}):
+                    log_to_json("WARNING", "Probe", f"手动单节点豁免失败计数: node={node_id} category={probe_exemption_reason({'probe_message': message, 'provenance': provenance})}")
+                else:
+                    node["consecutive_failures"] = int(node.get("consecutive_failures") or 0) + 1
             if ok:
                 for field in IP_ENRICHMENT_FIELDS:
                     value = temp_node.get(field)
@@ -5476,7 +5749,7 @@ def is_systemic_probe_failure(message: Any) -> bool:
         )
     )
 
-def test_multiple_nodes(node_ids: list[str], target_available: int | None = None, stop_requested: Callable[[], bool] | None = None) -> list[dict[str, Any]]:
+def test_multiple_nodes(node_ids: list[str], target_available: int | None = None, stop_requested: Callable[[], bool] | None = None, trigger: str = "auto") -> list[dict[str, Any]]:
     with lock:
         nodes = read_nodes()
         to_test = [n for n in nodes if n.get("id") in node_ids]
@@ -5498,18 +5771,30 @@ def test_multiple_nodes(node_ids: list[str], target_available: int | None = None
                 "latency_ms": 0,
                 "probe_status": "unavailable",
                 "probe_message": f"Failed to write configuration: {e}",
+                "local_failure_category": "config-write-failure",
                 "probed_at": time.time(),
             }
 
         latency = vpn_utils.ping_latency_ms(h, p)
         tun_idx = None
+        release_error_code = None
+        provenance: dict[str, Any] = {}
+        local_failure_category = ""
         try:
-            tun_idx = get_free_test_index()
+            try:
+                tun_idx = get_free_test_index(node_id, "probe")
+            except Exception as exc:
+                local_failure_category = "no-free-tun-index"
+                return {"id": node_id, "latency_ms": latency, "probe_status": "unavailable",
+                        "probe_message": str(exc), "probed_at": time.time(),
+                        "local_failure_category": local_failure_category}
             dev_name = f"tun{tun_idx}"
-            ok, message, _ = run_openvpn_until_ready(str(temp_path), keep_alive=False, route_nopull=True, timeout=12, dev=dev_name)
+            ok, message, _ = run_openvpn_until_ready(str(temp_path), keep_alive=False, route_nopull=True, timeout=12, dev=dev_name, provenance=provenance)
+            if not ok:
+                release_error_code = openvpn_error_code(message)
         finally:
             if tun_idx is not None:
-                release_test_index(tun_idx)
+                release_test_index(tun_idx, release_error_code)
             try:
                 if temp_path.exists():
                     temp_path.unlink()
@@ -5525,12 +5810,14 @@ def test_multiple_nodes(node_ids: list[str], target_available: int | None = None
             "probe_status": "available" if ok else "unavailable",
             "probe_message": message,
             "probed_at": time.time(),
+            "provenance": provenance,
         }
         return temp_node
 
     updated_nodes_map: dict[str, dict[str, Any]] = {}
     available_count = 0
     systemic_failure = ""
+    incident_recorded = False
     max_workers = min(NODE_PROBE_WORKERS, max(1, len(to_test)))
 
     # 1.2.4 batched persistence (the slimming item deferred from
@@ -5578,7 +5865,10 @@ def test_multiple_nodes(node_ids: list[str], target_available: int | None = None
                 row = by_id.get(nid)
                 if row is None:
                     continue
-                row.update(result)
+                clean_result = dict(result)
+                clean_result.pop("local_failure_category", None)
+                clean_result.pop("provenance", None)
+                row.update(clean_result)
                 # Phase 1: per-node failure counters feed the
                 # retained-pool liveness sweep (plan §三.5). Applied
                 # exactly once per result, against the fresh row, so
@@ -5588,10 +5878,16 @@ def test_multiple_nodes(node_ids: list[str], target_available: int | None = None
                     continue
                 counters_applied.add(nid)
                 if result.get("probe_status") == "available":
+                    with probe_pause_lock:
+                        if not probe_pause_state.get("paused"):
+                            probe_pause_state["continuous_since"] = 0.0
+                            _probe_pause_save()
                     row["consecutive_failures"] = 0
                     row["last_success_at"] = now
-                elif result.get("probe_status") is not None:
+                elif result.get("probe_status") is not None and not probe_result_is_exempt(result):
                     row["consecutive_failures"] = int(row.get("consecutive_failures") or 0) + 1
+                elif result.get("probe_status") is not None:
+                    log_to_json("WARNING", "Probe", f"豁免节点失败计数: node={nid} category={probe_exemption_reason(result)} counter={row.get('consecutive_failures', 0)}")
             write_json(NODES_FILE, sort_all_nodes(current_nodes))
         pending_results.clear()
         pending_testing.clear()
@@ -5647,8 +5943,11 @@ def test_multiple_nodes(node_ids: list[str], target_available: int | None = None
                     pending_results[nid] = result
                     if result.get("probe_status") == "available":
                         available_count += 1
-                    if is_systemic_probe_failure(result.get("probe_message")):
+                    if is_systemic_probe_failure(result.get("probe_message")) or probe_result_is_exempt(result):
                         systemic_failure = str(result.get("probe_message") or "")
+                        if not incident_recorded and trigger in ("auto", "refill") and probe_exemption_reason(result):
+                            record_probe_exemption(probe_exemption_reason(result), nid, incident=True, automatic=True)
+                            incident_recorded = True
                     maybe_flush()
 
                 if systemic_failure:
@@ -5871,7 +6170,8 @@ def connect_node(node_id: str) -> str:
             set_state(active_node_latency="切换预检", last_check_message="正在保持当前连接并预检目标节点...")
             test_index = None
             try:
-                test_index = get_free_test_index()
+                test_index = get_free_test_index(node_id, "preflight")
+                preflight_release_error = None
                 preflight_ok, preflight_message, _ = run_openvpn_until_ready(
                     str(config_path),
                     keep_alive=False,
@@ -5881,9 +6181,11 @@ def connect_node(node_id: str) -> str:
                     cancel_event=cancel_event,
                     track_pending=True,
                 )
+                if not preflight_ok:
+                    preflight_release_error = openvpn_error_code(preflight_message)
             finally:
                 if test_index is not None:
-                    release_test_index(test_index)
+                    release_test_index(test_index, locals().get("preflight_release_error"))
             if not connection_attempt_is_current(token, cancel_event):
                 raise ConnectionCancelled("连接操作已取消")
             if not preflight_ok:
@@ -6038,6 +6340,15 @@ def maintain_valid_nodes(force: bool = False, trigger: str = "auto") -> str:
     global active_openvpn_process, active_openvpn_node_id, is_connecting
     global _first_maintain_after_startup
     ensure_dirs()
+    if trigger in ("auto", "refill") and probe_is_paused():
+        st = load_probe_pause_state()
+        started = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(st.get("started_at") or time.time())))
+        msg = f"probing paused (local fault), since {started}, episode {st.get('episode', 1)}"
+        set_state(last_check_message=msg, probing_paused=True,
+                  probing_pause_reason=st.get("reason", "local fault"),
+                  probing_pause_started_at=st.get("started_at", 0),
+                  probing_pause_episode=st.get("episode", 1))
+        return msg
     if not maintenance_lock.acquire(blocking=False):
         msg = "节点维护任务正在运行，请稍后再试"
         set_state(last_check_message=msg)
@@ -6361,7 +6672,7 @@ def maintain_valid_nodes(force: bool = False, trigger: str = "auto") -> str:
                 print(f"[快速首连] {msg}", flush=True)
                 log_to_json("INFO", "Main", msg)
                 set_state(is_connecting=True, last_check_message=msg)
-                fast_results = test_multiple_nodes(fast_test_ids, target_available=TARGET_VALID_NODES)
+                fast_results = test_multiple_nodes(fast_test_ids, target_available=TARGET_VALID_NODES, trigger=trigger)
                 systemic_probe_failure = next(
                     (
                         str(result.get("probe_message") or "")
@@ -6449,7 +6760,7 @@ def maintain_valid_nodes(force: bool = False, trigger: str = "auto") -> str:
             log_to_json("INFO", "Main", msg)
 
             set_state(is_connecting=True, last_check_message="正在并发检测所有节点可用性...")
-            tested_results = test_multiple_nodes(to_test_ids, target_available=TARGET_VALID_NODES)
+            tested_results = test_multiple_nodes(to_test_ids, target_available=TARGET_VALID_NODES, trigger=trigger)
         _apply_probe_results(current_nodes, tested_results)
         is_connecting = False
 
@@ -8118,12 +8429,12 @@ INDEX_HTML = r"""<!doctype html>
     <div class="dropdown">
       <button id="github_btn" class="btn-primary" type="button" aria-expanded="false" aria-controls="github_dropdown" style="background: rgba(255, 255, 255, 0.08); border: 1px solid var(--border-color); color: var(--text-primary);">
         <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" fill="currentColor" viewBox="0 0 16 16" style="vertical-align: middle; margin-right: 4px;"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.012 8.012 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>
-        <span id="github_version_label">V1.3.4 正式版</span>
+        <span id="github_version_label">V1.3.5 正式版</span>
         <svg xmlns="http://www.w3.org/2000/svg" style="width:12px; height:12px; margin-left: 2px;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="3"><path stroke-linecap="round" stroke-linejoin="round" d="M19 9l-7 7-7-7" /></svg>
       </button>
       <div id="github_dropdown" class="dropdown-content github-dropdown">
         <div class="version-current">
-          <div id="current_version_label" class="version-current-label">V1.3.4 正式版</div>
+          <div id="current_version_label" class="version-current-label">V1.3.5 正式版</div>
           <div id="deployment_mode_label" class="version-current-meta">Python 源码部署 · 更新通道：main</div>
         </div>
         <div class="update-action-row">
@@ -9049,7 +9360,7 @@ function stableSortNodes() {
 function render(){
   updateRetainedPoolVisibilityUI();
   updateRetainedPoolEnabledUI();
-  const versionLabel = state.app_version_label || "V1.3.4 正式版";
+  const versionLabel = state.app_version_label || "V1.3.5 正式版";
   if ($("github_version_label")) $("github_version_label").textContent = versionLabel;
   if ($("current_version_label")) $("current_version_label").textContent = versionLabel;
   if ($("deployment_mode_label")) {
@@ -9154,7 +9465,9 @@ function render(){
   if ($("target")) $("target").textContent = state.target_valid_nodes || 3;
   if ($("active")) $("active").textContent = cardNode ? 1 : 0;
   
-  const statusMessage = state.last_check_message || "";
+  const statusMessage = state.probing_paused
+    ? `probing paused (local fault) since ${new Date((state.probing_pause_started_at || Date.now()/1000) * 1000).toLocaleString()}`
+    : (state.last_check_message || "");
   const activeNodeInfo = cardNode ? `<span class="badge available" style="margin-left:8px; padding:2px 8px;">${esc(translateCountry(cardNode.country))} (${esc(cardNode.id)})</span>` : `<span class="badge unavailable" style="margin-left:8px; padding:2px 8px;">无</span>`;
   const localProxy = state.local_proxy || `http://127.0.0.1:${state.proxy_port || 7928}`;
   if ($("status")) { $("status").innerHTML=`<span class="status-dot"></span>HTTP 代理本地接口：${esc(localProxy)} | 活动节点：${activeNodeInfo} | 状态：${esc(statusMessage)}`; }
@@ -11754,6 +12067,10 @@ class Handler(BaseHTTPRequestHandler):
         if effective_path == "": return
         
         if effective_path == "/api/login":
+            backoff_key, backoff_delay = reserve_login_slot(str(self.client_address[0]))
+            if backoff_delay:
+                self.send_json({"ok": False, "error": "请稍后重试"}, HTTPStatus.TOO_MANY_REQUESTS)
+                return
             try:
                 payload = self.read_json_body()
                 input_pwd = str(payload.get("password") or "")
@@ -11766,6 +12083,7 @@ class Handler(BaseHTTPRequestHandler):
                 password_matches = bool(expected_pwd) and secrets.compare_digest(input_pwd, str(expected_pwd))
                 username_matches = secrets.compare_digest(input_uname, str(expected_uname))
                 if password_matches and username_matches:
+                    clear_login_backoff(backoff_key)
                     token = uuid.uuid4().hex
                     purge_expired_sessions()
                     with lock:
@@ -11781,6 +12099,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.end_headers()
                     self.wfile.write(body)
                 else:
+                    record_login_failure(backoff_key)
                     self.send_json({"ok": False, "error": "用户名或密码不正确，请重新输入"}, HTTPStatus.FORBIDDEN)
             except Exception as exc:
                 self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
@@ -12328,7 +12647,10 @@ class Handler(BaseHTTPRequestHandler):
                     is_connecting = True
                 try:
                     set_state(is_connecting=True, last_check_message="正在手动测试节点可用性...")
-                    tested_nodes = test_multiple_nodes(node_ids)
+                    tested_nodes = test_multiple_nodes(node_ids, trigger="manual")
+                    for result in tested_nodes:
+                        result.pop("provenance", None)
+                        result.pop("local_failure_category", None)
                     self.send_json({"ok": True, "nodes": tested_nodes})
                 finally:
                     with lock:
@@ -12608,6 +12930,7 @@ def main() -> None:
     else:
         print("[警告] 代理网关启动超时，继续执行脚本...", flush=True)
 
+    start_probe_recheck_timer()
     threading.Thread(target=collector_loop, daemon=True).start()
     threading.Thread(target=ip_enrichment_loop, daemon=True).start()
     threading.Thread(target=background_proxy_checker, daemon=True).start()
@@ -12618,6 +12941,12 @@ def main() -> None:
     ui_host = ui_cfg.get("host", UI_HOST)
     ui_port = bounded_int(ui_cfg.get("port"), UI_PORT, 1, 65535)
     
+    try:
+        is_local_host = ui_host.lower() == "localhost" or ipaddress.ip_address(ui_host).is_loopback
+    except ValueError:
+        is_local_host = False
+    if not is_local_host:
+        print(f"[警告] Web 管理后台绑定在非本机地址 {ui_host}:{ui_port}，面板可能可从网络访问。", flush=True)
     print(f"UI: http://{ui_host}:{ui_port}/", flush=True)
     print(f"Proxy: http://{LOCAL_PROXY_HOST}:{LOCAL_PROXY_PORT}", flush=True)
     DualStackHTTPServer((ui_host, ui_port), Handler).serve_forever()
