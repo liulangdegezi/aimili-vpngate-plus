@@ -222,37 +222,164 @@ def get_app_version():
     try:
         with open(os.path.join(INSTALL_DIR, "VERSION"), "r", encoding="utf-8") as f:
             version = f.read().strip().lstrip("vV")
-        return version or "1.3.5"
+        return version or "1.3.6"
     except Exception:
-        return "1.3.5"
+        return "1.3.6"
 
 def load_ui_cfg():
     import json
-    path = "/opt/aimilivpn/vpngate_data/ui_auth.json"
-    cfg = {"host": "127.0.0.1", "port": 8787, "secret_path": "EJsW2EeBo9lY", "password": ""}
-    if os.path.exists(path):
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                for k, v in data.items():
-                    cfg[k] = v
-        except Exception:
-            pass
-    return cfg
+    path = os.path.join(INSTALL_DIR, "vpngate_data/ui_auth.json")
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+        if not isinstance(cfg, dict):
+            raise ValueError("config must be a JSON object")
+        return cfg
+    except FileNotFoundError:
+        return {"_config_error": "ui_auth.json is not installed", "host": "127.0.0.1"}
+    except Exception as exc:
+        return {"_config_error": str(exc), "host": "127.0.0.1"}
+
 
 def save_ui_cfg(cfg):
+    """Replace the full config. Load before editing; omitted keys are deleted."""
     import json
-    path = "/opt/aimilivpn/vpngate_data/ui_auth.json"
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    import tempfile
+    path = os.path.join(INSTALL_DIR, "vpngate_data/ui_auth.json")
+    tmp = None
     try:
-        if os.path.exists(path):
-            os.chmod(path, 0o600)
-        with open(path, "w", encoding="utf-8") as f:
+        if not isinstance(cfg, dict) or "_config_error" in cfg:
+            raise ValueError("config repair required")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        if os.path.lexists(path):
+            with open(path, "r", encoding="utf-8") as f:
+                current = json.load(f)
+            if not isinstance(current, dict):
+                raise ValueError("config must be a JSON object")
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".ui_auth.")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(cfg, f, ensure_ascii=False, indent=2)
-        os.chmod(path, 0o600)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
         return True
-    except Exception:
+    except Exception as exc:
+        print(f"ui_auth.json repair required; config was not saved: {exc}")
         return False
+    finally:
+        if tmp and os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def effective_panel_host(cfg):
+    """Verify expected bind against kernel listeners and panel HTTP readiness."""
+    import socket
+    import urllib.request
+    host = cfg.get("host", "::")
+    if not isinstance(cfg.get("secret_path"), str) or not cfg.get("secret_path"):
+        return None
+    try:
+        import ipaddress
+        if isinstance(host, str) and ":" in host and host != "::":
+            host = ipaddress.IPv6Address(host).compressed
+    except ipaddress.AddressValueError:
+        return None
+    if "ui_host_136_migration_done" not in cfg and host == "127.0.0.1":
+        host = "::"
+    port = int(cfg.get("port", 8787))
+    allowed = [host]
+    if host == "::":
+        allowed.append("0.0.0.0")
+    if host == "localhost":
+        allowed = ["127.0.0.1", "::1"]
+    for table, family in (("/proc/net/tcp6", socket.AF_INET6), ("/proc/net/tcp", socket.AF_INET)):
+        try:
+            with open(table) as f:
+                rows = f.readlines()[1:]
+            for row in rows:
+                try:
+                    fields = row.split()
+                    addr, port_hex = fields[1].split(":")
+                    if fields[3] != "0A" or int(port_hex, 16) != port:
+                        continue
+                    packed = bytes.fromhex(addr)
+                    packed = b"".join(packed[i:i+4][::-1] for i in range(0, len(packed), 4))
+                    bound = socket.inet_ntop(family, packed)
+                    if bound not in allowed:
+                        continue
+                    target = "127.0.0.1" if bound == "0.0.0.0" else ("::1" if bound == "::" else bound)
+                    target = f"[{target}]" if ":" in target else target
+                    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                    with opener.open(f"http://{target}:{port}/{cfg['secret_path']}/", timeout=2) as response:
+                        if response.status == 200:
+                            return bound if host != "localhost" else host
+                except Exception:
+                    continue
+        except Exception:
+            continue
+    return None
+
+
+def panel_access_lines(cfg, effective_host, public_v4="", public_v6=""):
+    import ipaddress
+    if "_config_error" in cfg:
+        return ["ui_auth.json repair required; panel bind could not be verified."]
+    if effective_host is None or not isinstance(cfg.get("secret_path"), str) or not cfg.get("secret_path"):
+        return ["Panel bind could not be verified; check ui_auth.json and service readiness."]
+    port = cfg.get("port", 8787)
+    secret = cfg.get("secret_path", "")
+    def public(value, version):
+        try:
+            ip = ipaddress.ip_address(value)
+            return str(ip) if ip.version == version and ip.is_global else ""
+        except ValueError:
+            return ""
+    v4, v6 = public(public_v4, 4), public(public_v6, 6)
+    def url(host):
+        host = f"[{host}]" if ":" in host else host
+        return f"http://{host}:{port}/{secret}/"
+    missing = "Public address could not be detected; substitute the server's public address."
+    if effective_host in ("127.0.0.1", "localhost", "::1"):
+        lines = ["Panel is bound to loopback; a public URL will not work."]
+        if v4 or v6:
+            target = v4 or f"[{v6}]"
+        else:
+            target = "<server-public-address>"
+            lines.append(missing)
+        lines.extend([f"ssh -L {port}:127.0.0.1:{port} root@{target}", url("127.0.0.1"),
+                      "Use ml -> configure web -> bind address to change the bind."])
+        if effective_host == "::1":
+            lines.append(f"For IPv6-only loopback use: ssh -L {port}:[::1]:{port} root@{target}")
+        return lines
+    if effective_host in ("::", "0.0.0.0"):
+        lines = [url(v4)] if v4 else [missing]
+        if effective_host == "::" and v6:
+            lines.append(url(v6))
+        return lines
+    return [url(effective_host)]
+
+
+def print_panel_access(wait=False, output=print):
+    cfg = load_ui_cfg()
+    host = None
+    if "_config_error" not in cfg:
+        for attempt in range(10 if wait else 1):
+            try:
+                host = effective_panel_host(cfg)
+            except Exception:
+                host = None
+            if host is not None:
+                break
+            if wait:
+                time.sleep(1)
+            cfg = load_ui_cfg()
+            if "_config_error" in cfg:
+                break
+    v4 = get_public_ip() if host is not None else ""
+    v6 = get_public_ipv6() if host in ("::", "::1", "localhost", "127.0.0.1") else ""
+    for line in panel_access_lines(cfg, host, v4, v6):
+        output(line)
+
 
 def load_state():
     import json
@@ -309,34 +436,32 @@ def ping_ip(ip):
     except Exception:
         return "无法连接"
 
+def detect_public_address(version):
+    import ipaddress
+    providers = ["https://api.ipify.org", "https://ifconfig.me/ip", "https://icanhazip.com"]
+    for provider in providers:
+        try:
+            result = subprocess.run(["curl", f"-{version}", "-fsS", "--max-time", "2", provider], capture_output=True, text=True, timeout=3)
+            ip = ipaddress.ip_address(result.stdout.strip())
+            if result.returncode == 0 and ip.version == version and ip.is_global:
+                return str(ip)
+        except Exception:
+            continue
+    return ""
+
+
 def get_public_ip():
-    path = "/opt/aimilivpn/vpngate_data/public_ip.txt"
-    if os.path.exists(path):
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                ip = f.read().strip()
-                if ip:
-                    return ip
-        except Exception:
-            pass
-    import urllib.request
-    # Try dual-stack first, then IPv6-only, then IPv4-only
-    for api_url in ["https://api64.ipify.org", "https://api6.ipify.org", "https://api.ipify.org"]:
-        try:
-            req = urllib.request.Request(api_url, headers={"User-Agent": "curl/7.68.0"})
-            with urllib.request.urlopen(req, timeout=2) as r:
-                ip = r.read().decode().strip()
-                if ip:
-                    try:
-                        os.makedirs(os.path.dirname(path), exist_ok=True)
-                        with open(path, "w", encoding="utf-8") as f:
-                            f.write(ip)
-                    except Exception:
-                        pass
-                    return ip
-        except Exception:
-            pass
-    return "您的服务器公网IP"
+    """Return a verified IPv4 or empty string; the sole caller handles failure.
+
+    Do not reuse public_ip.txt: a stale address can advertise the wrong server.
+    panel_access_lines renders an explicit message instead of a placeholder URL.
+    """
+    return detect_public_address(4)
+
+
+def get_public_ipv6():
+    return detect_public_address(6)
+
 
 def check_port_listening(port):
     for host, family in [("127.0.0.1", socket.AF_INET), ("::1", socket.AF_INET6)]:
@@ -443,16 +568,7 @@ def print_status():
     print_line(format_line(f"管理后台 (Port {ui_port})", backend_status))
     print_line(format_line("连接核心 (OpenVPN)", openvpn_status))
     
-    host_cfg = cfg.get("host", "::")
-    if host_cfg in ("127.0.0.1", "localhost"):
-        login_ip = "127.0.0.1"
-    elif host_cfg == "::1":
-        login_ip = "[::1]"
-    elif host_cfg == "::":
-        login_ip = get_public_ip()
-    else:
-        login_ip = f"[{host_cfg}]" if ":" in host_cfg else host_cfg
-    print_line(format_line("网页登录地址", f"{yellow}http://{login_ip}:{ui_port}/{secret_path}/{reset}"))
+    print_panel_access(output=print_line)
     print_line(format_line("网页管理账号", cfg.get("username", "未配置")))
     curr_pwd = cfg.get("password", "")
     masked_pwd = curr_pwd if len(curr_pwd) <= 4 else curr_pwd[:3] + "********" + curr_pwd[-2:]
@@ -649,6 +765,9 @@ def ask_restart():
 
 def configure_web():
     cfg = load_ui_cfg()
+    if "_config_error" in cfg:
+        print("ui_auth.json is not installed or needs repair; install AimiliVPN before configuring the panel.")
+        return
     while True:
         print("\033[H\033[J", end="")
         print("=======================================================")
@@ -677,7 +796,9 @@ def configure_web():
                 cfg['host'] = "::1"
             else:
                 cfg['host'] = "::"
-            save_ui_cfg(cfg)
+            cfg["ui_host_136_migration_done"] = True
+            if not save_ui_cfg(cfg):
+                return
             print(f"绑定地址已更新为: {cfg['host']}")
             ask_restart()
             break
@@ -685,13 +806,12 @@ def configure_web():
             print("\033[H\033[J", end="")
             new_path = generate_random_suffix()
             cfg['secret_path'] = new_path
-            save_ui_cfg(cfg)
+            if not save_ui_cfg(cfg):
+                return
             print("安全登录后缀已随机重置成功！")
             print(f"您的全新安全登录后缀为: {new_path}")
-            display_host = cfg['host']
-            if ":" in display_host:
-                display_host = f"[{display_host}]"
-            print(f"新的访问路径为: http://{display_host}:{cfg['port']}/{new_path}/")
+            cfg['secret_path'] = new_path
+            print_panel_access(wait=True)
             ask_restart()
             break
         elif key == '3' or key == 'q' or key == '\x03':
@@ -720,7 +840,8 @@ def configure_port():
                             time.sleep(2)
                             continue
                         cfg['port'] = port
-                        save_ui_cfg(cfg)
+                        if not save_ui_cfg(cfg):
+                            return
                         print(f"网页管理端口已更新为: {port}")
                         ask_restart()
                     else:
@@ -740,7 +861,8 @@ def configure_port():
                             time.sleep(2)
                             continue
                         cfg['proxy_port'] = port
-                        save_ui_cfg(cfg)
+                        if not save_ui_cfg(cfg):
+                            return
                         print(f"代理出站端口已更新为: {port}")
                         ask_restart()
                     else:
@@ -783,7 +905,8 @@ def configure_credentials():
                 continue
             cfg['username'] = new_uname
             cfg['password'] = new_pwd
-            save_ui_cfg(cfg)
+            if not save_ui_cfg(cfg):
+                return
             print("账号密码修改成功！")
             print(f"您的新管理账号: {new_uname}")
             print(f"您的新管理密码: {new_pwd}")
@@ -792,7 +915,8 @@ def configure_credentials():
             print("\033[H\033[J", end="")
             new_pwd = generate_random_password()
             cfg['password'] = new_pwd
-            save_ui_cfg(cfg)
+            if not save_ui_cfg(cfg):
+                return
             print("密码随机重置成功！")
             print(f"您的全新12位安全密码为: {new_pwd}")
             print("密码已保存在本地，不需要重启服务，刷新浏览器即可登录。")
@@ -873,7 +997,9 @@ def main():
         
     if len(sys.argv) > 1:
         cmd = sys.argv[1].lower()
-        if cmd == "start":
+        if cmd == "--access":
+            print_panel_access(wait=True)
+        elif cmd == "start":
             start_service()
         elif cmd == "stop":
             stop_service()
@@ -1094,16 +1220,32 @@ import sys
 
 auth_file, ui_port, secret_path, username, password = sys.argv[1:6]
 cfg = {
-    "host": "127.0.0.1",
+    "host": "::",
+    "ui_host_136_migration_done": True,
     "port": int(ui_port),
     "proxy_port": 7928,
     "secret_path": secret_path,
     "username": username,
     "password": password,
 }
-fd = os.open(auth_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-with os.fdopen(fd, "w", encoding="utf-8") as f:
-    json.dump(cfg, f, ensure_ascii=False, indent=2)
+import tempfile
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(auth_file), prefix=".ui_auth.")
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    try:
+        os.link(tmp, auth_file)
+    except OSError:
+        # Atomic create-if-absent fallback; never replace an existing file.
+        fd = os.open(auth_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+finally:
+    os.unlink(tmp)
 PY
 fi
 chmod 600 "$AUTH_FILE"
@@ -1267,22 +1409,10 @@ if [ -f "$AUTH_FILE" ]; then
     PROXY_PORT=$(python3 -c "import json; print(json.load(open('$AUTH_FILE')).get('proxy_port', 7928))" 2>/dev/null || echo "7928")
 fi
 
-# Get VPS public IP
-echo -e "正在获取 VPS 公网 IP..."
-PUBLIC_IP=$(curl -s --max-time 3 https://api.ipify.org || curl -s --max-time 3 https://ifconfig.me || curl -s --max-time 3 icanhazip.com || echo "您的服务器公网IP")
-echo -n "$PUBLIC_IP" > "${INSTALL_DIR}/vpngate_data/public_ip.txt"
-
-# Get VPS public IPv6
-echo -e "正在获取 VPS 公网 IPv6..."
-PUBLIC_IPV6=$(curl -6 -s --max-time 3 https://api.ipify.org || curl -6 -s --max-time 3 https://ifconfig.me || curl -6 -s --max-time 3 icanhazip.com || echo "")
-
 echo -e "\n${GREEN}==========================================================${PLAIN}"
 echo -e "${GREEN}             AimiliVPN 源码一键部署已完成！${PLAIN}"
 echo -e "${GREEN}==========================================================${PLAIN}"
-echo -e "  * 网页控制面板:  ${BLUE}http://${PUBLIC_IP}:${UI_PORT}/${SECRET_PATH}/${PLAIN}"
-if [ -n "$PUBLIC_IPV6" ]; then
-    echo -e "  * 网页控制面板(IPv6):  ${BLUE}http://[${PUBLIC_IPV6}]:${UI_PORT}/${SECRET_PATH}/${PLAIN}"
-fi
+/usr/bin/ml --access
 echo -e "  * 网页管理账号:  ${YELLOW}${USERNAME}${PLAIN}"
 echo -e "  * 网页管理密码:  ${YELLOW}${PASSWORD}${PLAIN}"
 echo -e "  * HTTP/SOCKS5 代理端口:  ${BLUE}http://127.0.0.1:${PROXY_PORT}/${PLAIN}"

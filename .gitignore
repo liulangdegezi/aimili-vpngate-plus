@@ -59,6 +59,7 @@ scratch/
 _site/
 *连接配置*
 test_*.py
+!tests/test_scheme135.py
 *.bak
 *.orig
 
@@ -66,4 +67,5 @@ test_*.py
 .DS_Store
 Thumbs.db
 Desktop.ini
-!tests/test_scheme135.py
+
+!tests/test_scheme136.py

@@ -912,8 +912,8 @@ class ManagerLogicTests(unittest.TestCase):
         self.assertEqual(519, entries[-1]["index"])
 
     def test_web_update_controls_only_expose_stable_main_channel(self) -> None:
-        self.assertEqual("1.3.5", manager.APP_VERSION)
-        self.assertEqual("V1.3.5 正式版", manager.APP_VERSION_LABEL)
+        self.assertEqual("1.3.6", manager.APP_VERSION)
+        self.assertEqual("V1.3.6 正式版", manager.APP_VERSION_LABEL)
         self.assertIn("检测更新", manager.INDEX_HTML)
         self.assertIn("/api/check_update", manager.INDEX_HTML)
         self.assertIn("/tree/main", manager.INDEX_HTML)
@@ -997,7 +997,7 @@ class ManagerLogicTests(unittest.TestCase):
             result = manager.check_latest_release()
 
         self.assertFalse(result["update_available"])
-        self.assertEqual("V1.3.5 正式版", result["current_version_label"])
+        self.assertEqual("V1.3.6 正式版", result["current_version_label"])
 
     def test_latest_release_check_no_release_returns_current_without_error(self) -> None:
         import io
@@ -1016,7 +1016,7 @@ class ManagerLogicTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertTrue(result["no_release"])
         self.assertFalse(result["update_available"])
-        self.assertEqual("1.3.5", result["current_version"])
+        self.assertEqual("1.3.6", result["current_version"])
 
     def test_full_sweep_order_fixed_ip_first(self) -> None:
         nodes = [
@@ -1819,17 +1819,17 @@ class CodeUpdateTests(unittest.TestCase):
             self.assertTrue(kwargs.get("start_new_session"))
 
     def test_version_sync_1_3_4(self) -> None:
-        self.assertEqual("1.3.5", manager.APP_VERSION)
-        self.assertEqual("V1.3.5 正式版", manager.APP_VERSION_LABEL)
-        self.assertIn("V1.3.5 正式版", manager.INDEX_HTML)
+        self.assertEqual("1.3.6", manager.APP_VERSION)
+        self.assertEqual("V1.3.6 正式版", manager.APP_VERSION_LABEL)
+        self.assertIn("V1.3.6 正式版", manager.INDEX_HTML)
         install_text = (manager.ROOT_DIR / "install.sh").read_text(encoding="utf-8")
-        self.assertIn('"1.3.5"', install_text)
+        self.assertIn('"1.3.6"', install_text)
         self.assertNotIn('"1.3.2"', install_text)
         compose_text = (manager.ROOT_DIR / "compose.yaml").read_text(encoding="utf-8")
-        self.assertIn(":1.3.5", compose_text)
+        self.assertIn(":1.3.6", compose_text)
         self.assertNotIn("1.3.2", compose_text)
         version_text = (manager.ROOT_DIR / "VERSION").read_text(encoding="utf-8").strip()
-        self.assertEqual("1.3.5", version_text)
+        self.assertEqual("1.3.6", version_text)
         changelog = (manager.ROOT_DIR / "CHANGELOG.md").read_text(encoding="utf-8")
         self.assertIn("## V1.3.3（2026-11-30，已发布正式版 v1.3.3）", changelog)
         self.assertIn("## V1.3.2（2026-11-19，已发布正式版 v1.3.2）", changelog)

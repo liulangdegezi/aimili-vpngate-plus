@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import csv
 import hashlib
+import gzip
 import hmac
 import ipaddress
 import json
@@ -30,6 +31,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
 import concurrent.futures
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 import sys
 import uuid
 from datetime import datetime, timezone
@@ -135,7 +140,7 @@ OPENVPN_AUTH_USER = os.environ.get("OPENVPN_AUTH_USER", "vpn")
 OPENVPN_AUTH_PASS = os.environ.get("OPENVPN_AUTH_PASS", "vpn")
 LOCAL_PROXY_HOST = os.environ.get("LOCAL_PROXY_HOST", "127.0.0.1")
 LOCAL_PROXY_PORT = env_int("LOCAL_PROXY_PORT", 7928, 1, 65535)
-UI_HOST = os.environ.get("UI_HOST", "127.0.0.1")
+UI_HOST = os.environ.get("UI_HOST", "::")
 UI_PORT = env_int("UI_PORT", 8787, 1, 65535)
 INVALID_BACKOFF_SECONDS = env_int("INVALID_BACKOFF_SECONDS", 30 * 60, 1)
 
@@ -214,7 +219,7 @@ UPDATE_COMMAND = (
 )
 
 ROOT_DIR = Path(sys.executable).resolve().parent if globals().get("__compiled__") else Path(__file__).resolve().parent
-DEFAULT_APP_VERSION = "1.3.5"
+DEFAULT_APP_VERSION = "1.3.6"
 try:
     _version_text = (ROOT_DIR / "VERSION").read_text(encoding="utf-8").strip()
 except OSError:
@@ -418,8 +423,27 @@ def upstream_proxy_auth_file() -> str | None:
         return None
 
 def write_json(path: Path, data: Any) -> None:
+    """Atomically replace the document; omitted keys are deleted, never merged.
+
+    Load the full config before editing it to retain unknown extension keys.
+    Existing corrupt auth files still require explicit repair.
+    """
     with lock:
-        tmp = path.with_suffix(path.suffix + ".tmp")
+        if path.name == "ui_auth.json" and not isinstance(data, dict):
+            raise ValueError("ui_auth.json must be a JSON object")
+        if path.name == "ui_auth.json" and os.path.lexists(path):
+            try:
+                existing = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(existing, dict):
+                    raise ValueError("config is not an object")
+            except Exception as exc:
+                raise ValueError("ui_auth.json needs repair; refusing to overwrite") from exc
+        if path.name == "ui_auth.json":
+            fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".ui_auth.")
+            os.close(fd)
+            tmp = Path(tmp_name)
+        else:
+            tmp = path.with_suffix(path.suffix + ".tmp")
         try:
             # Stream the document directly to the temporary file instead of
             # first materializing the whole pretty-printed JSON string. The
@@ -444,6 +468,32 @@ def write_json(path: Path, data: Any) -> None:
                 path.chmod(0o600)
             except OSError:
                 pass
+
+_connection_config_warning_emitted = False
+_migration_notice_pending = False
+_migration_notice_emitted = False
+_config_save_warning_emitted = False
+_MIGRATION_NOTICE = "[Auth] Panel bind migrated from 127.0.0.1 to all interfaces (::); it can be reached from the network and receive automated scans. Use the ml menu to switch back to loopback."
+def emit_pending_migration_notice() -> bool:
+    global _migration_notice_pending, _migration_notice_emitted
+    if not _migration_notice_pending or _migration_notice_emitted:
+        return False
+    _migration_notice_pending = False
+    _migration_notice_emitted = True
+    print(_MIGRATION_NOTICE, flush=True)
+    return True
+
+def persist_connection_config(path: Path, data: dict[str, Any]) -> bool:
+    """Persist connection state without letting damaged UI config block VPN."""
+    global _connection_config_warning_emitted
+    try:
+        write_json(path, data)
+        return True
+    except Exception as exc:
+        if not _connection_config_warning_emitted:
+            _connection_config_warning_emitted = True
+            print(f"[配置警告] ui_auth.json 未能保存；连接继续，需手动修复: {exc}", flush=True)
+        return False
 
 def read_json(path: Path, default: Any) -> Any:
     with lock:
@@ -481,8 +531,6 @@ def malloc_trim() -> bool:
     except Exception:
         _libc_trim_unavailable = True
         return False
-
-import hashlib
 
 def generate_random_password() -> str:
     import string
@@ -594,6 +642,7 @@ def normalize_peers_config(raw: Any, own_peer_id: str) -> tuple[list[dict[str, A
 
 
 def load_ui_config() -> dict[str, Any]:
+    global _migration_notice_pending, _config_save_warning_emitted
     with lock:
         auth_file = DATA_DIR / "ui_auth.json"
         config = {
@@ -601,6 +650,7 @@ def load_ui_config() -> dict[str, Any]:
             "secret_path": "EJsW2EeBo9lY",
             "password": "",
             "host": UI_HOST,
+            "ui_host_136_migration_done": True,
             "port": UI_PORT,
             "proxy_port": LOCAL_PROXY_PORT,
             "routing_mode": "auto",
@@ -619,6 +669,8 @@ def load_ui_config() -> dict[str, Any]:
             "peers": [],
         }
         updated = False
+        corrupt_existing = False
+        migrated_host = False
         if auth_file.exists():
             try:
                 auth_file.chmod(0o600)
@@ -626,13 +678,27 @@ def load_ui_config() -> dict[str, Any]:
                 pass
             try:
                 data = json.loads(auth_file.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    raise ValueError("ui_auth.json must be a JSON object")
                 for key, val in data.items():
                     config[key] = val
+                if "ui_host_136_migration_done" not in data:
+                    if data.get("host") == "127.0.0.1":
+                        config["host"] = "::"
+                        migrated_host = True
+                    config["ui_host_136_migration_done"] = True
+                    updated = True
                 for key in ["host", "port", "proxy_port", "routing_mode", "force_country", "routing_ip_type", "connection_enabled", "fixed_node_id", "favorite_node_ids", "fav_fail_fallback", "discovery_countries", "show_retained_pool_ips", "retained_pool_enabled", "peer_id", "peer_name", "peer_shared_key", "peers"]:
                     if key not in data:
                         updated = True
-            except Exception:
-                pass
+            except Exception as exc:
+                corrupt_existing = True
+                config["host"] = "127.0.0.1"
+                config["username"] = ""
+                config["password"] = ""
+                if not getattr(load_ui_config, "_corrupt_warned", False):
+                    print(f"[Auth] ui_auth.json is unreadable or invalid; repair required; using loopback fallback: {exc}", flush=True)
+                    load_ui_config._corrupt_warned = True
         
         if not config.get("username"):
             config["username"] = generate_random_username()
@@ -703,12 +769,16 @@ def load_ui_config() -> dict[str, Any]:
             config["peers"] = normalized_peers
             updated = True
 
-        if not auth_file.exists() or updated:
+        if migrated_host and not _migration_notice_emitted:
+            _migration_notice_pending = True
+        if not corrupt_existing and (not auth_file.exists() or updated):
             try:
                 DATA_DIR.mkdir(exist_ok=True, parents=True)
                 write_json(auth_file, config)
-            except Exception:
-                pass
+            except Exception as exc:
+                if not _config_save_warning_emitted:
+                    _config_save_warning_emitted = True
+                    print(f"[Auth] ui_auth.json needs repair; config was not saved: {exc}", flush=True)
                 
         return config
 
@@ -823,34 +893,189 @@ def get_session_token(password: str, username: str = "admin") -> str:
     return hashlib.sha256((username + ":" + password + salt).encode("utf-8")).hexdigest()
 
 _last_cleanup_time = 0.0
+LOG_DAILY_CAP = 128 * 1024 * 1024
+LOG_TOTAL_CAP = 768 * 1024 * 1024
+LOG_RAW_DAYS = 3
+LOG_RETAIN_DAYS = 30
+_log_warned: dict[str, str] = {}
+_log_thread_lock = threading.RLock()
+
+class _LogFileLock:
+    """Acquire append/maintenance ownership with a bounded wait."""
+    def __enter__(self):
+        deadline = time.monotonic() + 2.0
+        if not _log_thread_lock.acquire(timeout=max(0, deadline - time.monotonic())):
+            raise TimeoutError("timed out waiting for log thread lock")
+        self.fd = None
+        try:
+            (DATA_DIR / "logs").mkdir(parents=True, exist_ok=True)
+            if fcntl is not None:
+                self.fd = open(DATA_DIR / "logs" / ".lock", "a+")
+                while True:
+                    try:
+                        fcntl.flock(self.fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError("timed out waiting for log file lock")
+                        time.sleep(min(0.05, max(0, deadline - time.monotonic())))
+            return self
+        except BaseException:
+            if self.fd is not None:
+                self.fd.close()
+            _log_thread_lock.release()
+            raise
+
+    def __exit__(self, *_):
+        try:
+            if self.fd is not None:
+                try:
+                    fcntl.flock(self.fd.fileno(), fcntl.LOCK_UN)
+                finally:
+                    self.fd.close()
+        finally:
+            _log_thread_lock.release()
+
+def _log_warning_once(key: str, message: str) -> None:
+    day = datetime.now().date().isoformat()
+    if _log_warned.get(key) != day:
+        _log_warned[key] = day
+        print(f"[Log Warning] {message}", flush=True)
+
+def _ordinary_logs(logs_dir: Path):
+    files = []
+    for path in logs_dir.iterdir():
+        match = re.fullmatch(r"(\d{4}-\d{2}-\d{2})\.json(?:\.gz)?", path.name)
+        if match:
+            try:
+                day = datetime.strptime(match.group(1), "%Y-%m-%d").date()
+            except ValueError:
+                continue
+            files.append((day, path))
+    return sorted(files)
+
+
+def _prune_logs(logs_dir: Path) -> None:
+    # Caller holds the log lock; rescan after deletion/compression.
+    today = datetime.now().date()
+    for day, path in _ordinary_logs(logs_dir):
+        if day < today and (today - day).days >= LOG_RETAIN_DAYS:
+            path.unlink(missing_ok=True)
+    total = sum(p.stat().st_size for p in logs_dir.iterdir() if p.name != ".lock" and p.is_file())
+    for day, path in _ordinary_logs(logs_dir):
+        if total <= LOG_TOTAL_CAP:
+            break
+        if day < today:
+            size = path.stat().st_size
+            path.unlink()
+            total -= size
+    if total > LOG_TOTAL_CAP:
+        _log_warning_once("total-cap", "log ceiling cannot be met without deleting active or nonordinary files")
+
+
+def _log_identity(path: Path):
+    st = path.stat()
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+_log_compression_lock = threading.Lock()
+
+
+def _compress_log(source: Path, day) -> None:
+    with _log_compression_lock:
+        _compress_log_reserved(source, day)
+
+
+def _compress_log_reserved(source: Path, day) -> None:
+    temp = source.with_suffix(".json.gz.tmp")
+    archive = source.with_suffix(".json.gz")
+    handle = None
+    try:
+        with _LogFileLock():
+            if day >= datetime.now().date() or not source.exists():
+                return
+            identity = _log_identity(source)
+            # Reservation survives while gzip runs outside the log lock.
+            # A crashed worker releases it; its partial bytes are reset.
+            handle = temp.open("a+b")
+            try:
+                if fcntl is not None:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                handle.close()
+                handle = None
+                return
+            handle.seek(0)
+            handle.truncate()
+        with source.open("rb") as raw, gzip.GzipFile(fileobj=handle, mode="wb", mtime=0) as zipped:
+            shutil.copyfileobj(raw, zipped)
+        handle.flush()
+        os.fsync(handle.fileno())
+        # Validate the replacement, including recovery with both source/archive.
+        with gzip.open(temp, "rb") as zipped, source.open("rb") as raw:
+            while True:
+                chunk = raw.read(1024 * 1024)
+                if zipped.read(len(chunk) or 1) != chunk:
+                    raise ValueError("gzip verification failed")
+                if not chunk:
+                    break
+        with _LogFileLock():
+            if day < datetime.now().date() and source.exists() and _log_identity(source) == identity:
+                installed = archive
+                suffix = 1
+                while True:
+                    try:
+                        os.link(temp, installed)
+                        break
+                    except FileExistsError:
+                        installed = archive.with_name(f"{archive.name[:-3]}.{suffix}.gz")
+                        suffix += 1
+                temp.unlink()
+                source.unlink()
+    except Exception as exc:
+        _log_warning_once("compression", f"compression failed; source preserved: {exc}")
+    finally:
+        if handle is not None:
+            try:
+                with _LogFileLock():
+                    if temp.exists() and temp.stat().st_ino == os.fstat(handle.fileno()).st_ino:
+                        handle.close()
+                        handle = None
+                        temp.unlink()
+            except Exception as exc:
+                _log_warning_once("compression-cleanup", str(exc))
+            finally:
+                if handle is not None:
+                    handle.close()
+
 
 def cleanup_old_logs(logs_dir: Path) -> None:
-    global _last_cleanup_time
-    now = time.time()
-    with lock:
-        if now - _last_cleanup_time < 3600:
-            return
-        _last_cleanup_time = now
     try:
-        three_days_sec = 3 * 24 * 60 * 60
-        for path in logs_dir.glob("*.json"):
-            match = re.match(r"^(\d{4}-\d{2}-\d{2})\.json$", path.name)
-            if match:
-                date_str = match.group(1)
-                try:
-                    file_time = time.mktime(time.strptime(date_str, "%Y-%m-%d"))
-                    today_str = time.strftime("%Y-%m-%d", time.localtime())
-                    today_time = time.mktime(time.strptime(today_str, "%Y-%m-%d"))
-                    if today_time - file_time >= three_days_sec:
-                        with lock:
-                            path.unlink()
-                        print(f"[清理] 已删除3天前的旧日志文件: {path.name}", flush=True)
-                except Exception:
-                    if now - path.stat().st_mtime > three_days_sec:
-                        with lock:
-                            path.unlink()
-    except Exception as e:
-        print(f"[清理错误] 清理旧日志失败: {e}", flush=True)
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        with _LogFileLock():
+            _prune_logs(logs_dir)
+            low_disk = shutil.disk_usage(logs_dir).free < 256 * 1024 * 1024
+            candidates = [(day, path) for day, path in _ordinary_logs(logs_dir)
+                          if path.suffix == ".json" and (datetime.now().date() - day).days >= LOG_RAW_DAYS]
+        if low_disk:
+            _log_warning_once("low-disk", "free disk below 256 MiB; skipping compression, pruning continues")
+        else:
+            for day, path in candidates:
+                if shutil.disk_usage(logs_dir).free < 256 * 1024 * 1024:
+                    _log_warning_once("low-disk", "free disk below 256 MiB; skipping compression, pruning continues")
+                    break
+                _compress_log(path, day)
+        with _LogFileLock():
+            _prune_logs(logs_dir)
+    except Exception as exc:
+        _log_warning_once("maintenance", f"maintenance failed safely: {exc}")
+
+
+def log_maintenance_worker() -> None:
+    while True:
+        cleanup_old_logs(DATA_DIR / "logs")
+        time.sleep(3600)
+
 
 def read_recent_log_entries(log_file: Path, limit: int = WEB_LOG_MAX_ENTRIES) -> list[dict[str, Any]]:
     if limit <= 0 or not log_file.exists():
@@ -873,20 +1098,23 @@ def log_to_json(level: str, module: str, message: str) -> None:
     try:
         logs_dir = DATA_DIR / "logs"
         logs_dir.mkdir(exist_ok=True, parents=True)
-        date_str = time.strftime("%Y-%m-%d", time.localtime())
-        log_file = logs_dir / f"{date_str}.json"
-        entry = {
-            "timestamp": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
-            "level": level,
-            "module": module,
-            "message": message
-        }
-        with lock:
-            with open(log_file, "a", encoding="utf-8") as f:
-                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
-        cleanup_old_logs(logs_dir)
+        with _LogFileLock():
+            local_now = time.localtime()
+            log_file = logs_dir / (time.strftime("%Y-%m-%d", local_now) + ".json")
+            entry = {
+                "timestamp": time.strftime("%Y-%m-%d %H:%M:%S", local_now),
+                "level": level, "module": module, "message": message,
+            }
+            encoded = (json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8")
+            try: size = log_file.stat().st_size
+            except FileNotFoundError: size = 0
+            if size + len(encoded) > LOG_DAILY_CAP:
+                _log_warning_once("daily-cap", "daily JSON log reached 128 MiB; events are being dropped")
+                return
+            with open(log_file, "ab") as f:
+                f.write(encoded)
     except Exception as e:
-        print(f"[Log Error] Failed to write JSON log: {e}", flush=True)
+        _log_warning_once("append", f"Failed to write JSON log: {e}")
 
 def set_state(**updates: Any) -> None:
     # Keep the read-modify-write transaction atomic across background threads.
@@ -6149,7 +6377,7 @@ def connect_node(node_id: str) -> str:
         auth_file = DATA_DIR / "ui_auth.json"
         with lock:
             DATA_DIR.mkdir(exist_ok=True, parents=True)
-            write_json(auth_file, ui_cfg)
+            persist_connection_config(auth_file, ui_cfg)
 
         set_state(active_node_latency="写入配置", last_check_message="正在写入 OpenVPN 节点配置文件...")
         config_path = Path(node["config_file"])
@@ -6284,7 +6512,7 @@ def connect_node(node_id: str) -> str:
                     _ph = f"[{LOCAL_PROXY_HOST}]" if ":" in LOCAL_PROXY_HOST else LOCAL_PROXY_HOST
                     item["probe_message"] = f"Active node. HTTP proxy: http://{_ph}:{LOCAL_PROXY_PORT}"
             write_json(NODES_FILE, sort_all_nodes(current_nodes))
-            write_json(auth_file, latest_ui_cfg)
+            persist_connection_config(auth_file, latest_ui_cfg)
             consecutive_proxy_failures = 0
             last_proxy_failure_node_id = node_id
             set_state(
@@ -8429,12 +8657,12 @@ INDEX_HTML = r"""<!doctype html>
     <div class="dropdown">
       <button id="github_btn" class="btn-primary" type="button" aria-expanded="false" aria-controls="github_dropdown" style="background: rgba(255, 255, 255, 0.08); border: 1px solid var(--border-color); color: var(--text-primary);">
         <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" fill="currentColor" viewBox="0 0 16 16" style="vertical-align: middle; margin-right: 4px;"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.012 8.012 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>
-        <span id="github_version_label">V1.3.5 正式版</span>
+        <span id="github_version_label">V1.3.6 正式版</span>
         <svg xmlns="http://www.w3.org/2000/svg" style="width:12px; height:12px; margin-left: 2px;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="3"><path stroke-linecap="round" stroke-linejoin="round" d="M19 9l-7 7-7-7" /></svg>
       </button>
       <div id="github_dropdown" class="dropdown-content github-dropdown">
         <div class="version-current">
-          <div id="current_version_label" class="version-current-label">V1.3.5 正式版</div>
+          <div id="current_version_label" class="version-current-label">V1.3.6 正式版</div>
           <div id="deployment_mode_label" class="version-current-meta">Python 源码部署 · 更新通道：main</div>
         </div>
         <div class="update-action-row">
@@ -9360,7 +9588,7 @@ function stableSortNodes() {
 function render(){
   updateRetainedPoolVisibilityUI();
   updateRetainedPoolEnabledUI();
-  const versionLabel = state.app_version_label || "V1.3.5 正式版";
+  const versionLabel = state.app_version_label || "V1.3.6 正式版";
   if ($("github_version_label")) $("github_version_label").textContent = versionLabel;
   if ($("current_version_label")) $("current_version_label").textContent = versionLabel;
   if ($("deployment_mode_label")) {
@@ -12051,13 +12279,35 @@ class Handler(BaseHTTPRequestHandler):
             date_str = time.strftime("%Y-%m-%d", time.localtime())
             log_file = logs_dir / f"{date_str}.json"
             entries: list[dict[str, Any]] = []
-            if log_file.exists():
-                try:
-                    with lock:
-                        entries = read_recent_log_entries(log_file)
-                except Exception as e:
-                    print(f"[API Logs] Error reading log file: {e}", flush=True)
-            self.send_json({"logs": entries})
+            try:
+                with _LogFileLock():
+                    if log_file.exists():
+                        max_bytes = 512 * 1024
+                        with open(log_file, "rb") as f:
+                            size = log_file.stat().st_size
+                            f.seek(max(0, size - max_bytes))
+                            raw = f.read(max_bytes)
+                        if size > max_bytes:
+                            if b"\n" not in raw:
+                                raise ValueError("selected log tail contains no complete record")
+                            raw = raw.partition(b"\n")[2]
+                        parsed = []
+                        for row in raw.splitlines():
+                            if not row:
+                                continue
+                            try:
+                                item = json.loads(row)
+                            except (json.JSONDecodeError, UnicodeDecodeError):
+                                continue
+                            if not isinstance(item, dict):
+                                raise ValueError("selected log tail contains a non-object record")
+                            parsed.append(item)
+                        entries = parsed[-500:]
+                        while len(json.dumps({"logs": entries}, ensure_ascii=False).encode("utf-8")) > max_bytes and entries:
+                            entries.pop(0)
+                self.send_json({"logs": entries})
+            except Exception as e:
+                self.send_json({"error": "logs unavailable or invalid"}, HTTPStatus.INTERNAL_SERVER_ERROR)
         else:
             self.send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
 
@@ -12807,20 +13057,99 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
 
+TEE_LOG_CAP = 10 * 1024 * 1024
+
+def _cap_legacy_log_tail(path: Path, cap: int | None = None) -> None:
+    cap = TEE_LOG_CAP if cap is None else cap
+    try:
+        if path.stat().st_size <= cap:
+            return
+        with path.open("rb") as source:
+            source.seek(-cap - 1, os.SEEK_END)
+            starts_at_boundary = source.read(1) == b"\n"
+            tail = source.read(cap)
+        if not starts_at_boundary:
+            newline = tail.find(b"\n")
+            if newline >= 0 and newline < len(tail) - 1:
+                tail = tail[newline + 1:]
+        temp = path.with_name(path.name + ".cap.tmp")
+        with temp.open("wb") as target:
+            target.write(tail)
+            target.flush()
+            os.fsync(target.fileno())
+        os.replace(temp, path)
+    except OSError:
+        try:
+            temp.unlink()
+        except (OSError, UnboundLocalError):
+            pass
+
 class Tee:
     def __init__(self, file_path: str):
-        Path(file_path).parent.mkdir(exist_ok=True, parents=True)
-        self.file = open(file_path, "a", encoding="utf-8")
+        self.path = Path(file_path)
+        self._lock = threading.RLock()
+        self.path.parent.mkdir(exist_ok=True, parents=True)
+        _cap_legacy_log_tail(self.path)
+        _cap_legacy_log_tail(Path(str(self.path) + ".1"))
+        self.file = open(self.path, "a", encoding="utf-8")
         self.stdout = sys.stdout
+        self._size = os.fstat(self.file.fileno()).st_size
+        self._next_path_check = 0.0
+        self._rotation_retry_after = 0.0
 
     def write(self, data: str) -> None:
-        self.stdout.write(data)
-        self.file.write(data)
-        self.file.flush()
+        with self._lock:
+            self.stdout.write(data)
+            try:
+                # Use the open descriptor on the hot path. Check external
+                # deletion/rotation at most once per second.
+                now = time.monotonic()
+                if now >= self._next_path_check or self.file.closed:
+                    self._next_path_check = now + 1
+                    try:
+                        same_file = os.path.samestat(self.path.stat(), os.fstat(self.file.fileno()))
+                    except (OSError, ValueError):
+                        same_file = False
+                    if not same_file:
+                        self.file.close()
+                        self.path.parent.mkdir(parents=True, exist_ok=True)
+                        self.file = open(self.path, "a", encoding="utf-8")
+                        self._size = os.fstat(self.file.fileno()).st_size
+                encoded_size = len(data.encode("utf-8"))
+                if self._size + encoded_size > TEE_LOG_CAP and now >= self._rotation_retry_after:
+                    try:
+                        self.file.flush()
+                        self.file.close()
+                        for n in range(5, 1, -1):
+                            src = Path(str(self.path) + f".{n-1}")
+                            if src.exists():
+                                os.replace(src, Path(str(self.path) + f".{n}"))
+                        if self.path.exists():
+                            os.replace(self.path, Path(str(self.path) + ".1"))
+                        self.file = open(self.path, "a", encoding="utf-8")
+                        self._size = 0
+                    except OSError as exc:
+                        try:
+                            print(f"[Tee] log rotation failed; continuing active log: {exc}", file=sys.__stderr__, flush=True)
+                        except Exception:
+                            pass
+                        if self.file.closed:
+                            self.file = open(self.path, "a", encoding="utf-8")
+                        self._rotation_retry_after = now + 5.0
+                self.file.write(data)
+                self.file.flush()
+                self._size += encoded_size
+            except (OSError, ValueError):
+                # Disk errors and external removal must not break print().
+                self._next_path_check = 0
 
     def flush(self) -> None:
-        self.stdout.flush()
-        self.file.flush()
+        with self._lock:
+            self.stdout.flush()
+            try:
+                self.file.flush()
+            except (OSError, ValueError):
+                pass
 
     def isatty(self) -> bool:
         return self.stdout.isatty()
@@ -12852,6 +13181,8 @@ def main() -> None:
     tee = Tee(str(log_file))
     sys.stdout = tee
     sys.stderr = tee
+    emit_pending_migration_notice()
+    threading.Thread(target=log_maintenance_worker, name="log-maintenance", daemon=True).start()
 
     write_json(
         STATE_FILE,

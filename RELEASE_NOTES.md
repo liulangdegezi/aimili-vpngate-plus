@@ -1,13 +1,7 @@
-# AimiliVPN V1.3.5
+# AimiliVPN 1.3.6
 
-- The panel binds to 127.0.0.1 by default on fresh installations. Existing saved host settings and Compose's explicit 0.0.0.0 binding are preserved. Startup warns when the panel binds outside localhost.
-- Snapshot fetches retry transient failures once and preserve rejected response bytes with row, skipped-row, byte-count, and SHA-256 evidence. Invalid Content-Length responses follow the transient transport-failure path.
-- Automatic probe exemptions feed a persisted local-fault circuit breaker for both scheduled and refill probes. Recovery checks run immediately after a paused restart; escalation applies only to a second pause within 24 hours.
-- Login retry reservations are bounded to 30 seconds and return a retry response without tying up request threads. Only failed credentials increase the failure count; successful login clears it.
-- TUN allocation logs are written outside the index lock, and release records carry the diagnosed OpenVPN error code.
-- Local snapshot parsing accepts LF and CRLF equivalently and rejects snapshots separated only by lone CR characters. These behaviors are pinned by local parser tests; no upstream differential parser tests are claimed.
+New installs listen on all interfaces (`::`). Existing persisted `127.0.0.1` panel binds migrate once to `::`; the migration notice is written to `vpngate.log` and the service journal after logging starts. Use `ml` → configure web → bind address to return to loopback. Upgrades preserve the existing secret path and login credentials.
 
-- Known test-coverage gaps: real-socket truncated-response handling, mirror retry/age paths, and parallel-login behavior are not covered by automated tests in this release.
-- Cross-process TUN allocation locking (flock) is conditional: allocation logs will be observed for two weeks after release, and locking will only be added in a patch release if two-sided collision evidence appears.
+If `ui_auth.json` is corrupt or unreadable, startup preserves the file, uses an in-memory loopback fallback, and reports that manual repair is required. Panel login and public access URLs remain unavailable until the file is repaired and the service restarts. The `ml` tool reports a missing config as not installed and never creates one with a default secret.
 
-No node-table or configuration-store format changes are included. Existing installations can upgrade directly from 1.3.4 or earlier.
+Installer access instructions use the verified effective bind, configured port, and preserved secret path. Secret reset output does not print an invalid `[::]` or empty-secret URL. Daily JSON logs cap at 128 MiB, retain 30 local-date days under a 768 MiB directory ceiling, and the current-day API tail is limited to 500 entries/512 KiB. `vpngate.log` rotates at 10 MiB with five retained files; oversized legacy active and `.1` logs are capped to their newest tail. Archive compression preserves existing `.json.gz` files and installs collisions under unique suffixes.
